@@ -11,11 +11,10 @@ struct Visibility {
     Yosys::dict<int, Yosys::SigBit> emitted;
     Yosys::dict<int, Yosys::pool<int>> required;
 
-    Yosys::pool<int> defined_bits;
+    Yosys::dict<Yosys::SigBit, std::optional<int>> defined_bits;
     bool undef_domain_valid = true;
 
     explicit Visibility(Yosys::ModWalker &walker);
-    int control(Yosys::SigBit bit);
     std::optional<int> defined_bit(Yosys::SigBit bit);
     int of_bit(Yosys::SigBit bit);
     int on_edge(Yosys::Cell *cell, Yosys::IdString port, int offset);

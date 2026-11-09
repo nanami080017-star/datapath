@@ -187,3 +187,14 @@ module lift_identity_unknown(input [6:0] u, input [3:0] b, input p,s, output [7:
   wire [7:0] a = {p | 1'bx,u};
   assign y = s ? a+b : a;
 endmodule
+
+module share_hidden_x(input r, input [7:0] a, b, c, d, output [15:0] y);
+    wire s = r | 1'bx;
+    wire [15:0] p = a * b, q = c * d;
+    assign y = s ? p : q;
+endmodule
+
+module specialize_case_eq(input r, input [7:0] a, b, d, output [7:0] y);
+    wire [7:0] t = ((r | 1'bx) === 1'b0) ? a : b;
+    assign y = r ? d : t;
+endmodule

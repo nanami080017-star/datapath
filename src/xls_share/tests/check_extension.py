@@ -9,6 +9,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 TESTS = {
+    "defined_uses": [
+        ("share_hidden_x", "", "", "16'0000000000000000"),
+        ("specialize_case_eq", "", "", "8'10101010"),
+    ],
     "identity_data": [("lift_identity_unknown", "", "", "identity_unknown")],
     "area_eligibility": [
         ("narrow_share", "", "-rewrite-test", "narrow_share"),
@@ -59,10 +63,17 @@ def main():
             "lift_unknown": "eval -set a 8'h0 -set b 8'h2 -show y",
             "identity_unknown": "eval -set s 0 -set p 0 -set u 7'b1010101 -set b 4'd2 -show y",
         }.get(changed, "")
-        simplify = "" if observe else "opt_expr"
+        probe = {
+            "share_hidden_x": "eval -set r 0 -set a 0 -set b 1 -set c 1 -set d 0 -show y",
+            "specialize_case_eq": "eval -set r 0 -set a 8'h55 -set b 8'haa -set d 8'hff -show y",
+        }.get(name)
+        process = "proc -noopt" if probe else "proc"
+        simplify = "" if observe or probe else "opt_expr"
+        probe_outputs = f"select gold\n{probe}\nselect gate\n{probe}\nselect *" if probe else ""
+        lower = probe_outputs if name == "specialize_case_eq" else f"techmap\nopt_clean\n{probe_outputs}"
         script = f"""read_verilog {ROOT}/src/xls_share/tests/extension.v
 hierarchy -top {name}
-proc
+{process}
 {simplify}
 opt_clean
 {prepare}
@@ -76,12 +87,13 @@ opt_clean
 write_json {after}
 {observe}
 select *
-techmap
-opt_clean
-rename -hide
+{lower}
+"""
+        if name != "share_hidden_x":
+            script += f"""rename -hide
 equiv_make gold gate equiv
 hierarchy -top equiv
-equiv_simple
+equiv_simple{" -undef" if probe else ""}
 equiv_status -assert
 """
         ys, log = args.out / (name + ".ys"), args.out / (name + ".log")
@@ -104,6 +116,10 @@ equiv_status -assert
                 result["pass"] = "XLS apply lift:" not in trace and "8'000000x0" in trace
             elif changed == "identity_unknown":
                 result["pass"] = "XLS apply lift:" not in trace and "8'x1010101" in trace
+            elif probe:
+                outputs = re.findall(r"^Eval result: .* = (.*)\.$", trace, re.M)
+                result["pass"] = outputs == [changed, changed] and (name != "share_hidden_x" or a == b)
+                result["outputs"] = outputs
             elif changed == "narrow_share":
                 result["pass"] = "XLS resource candidates=1." in trace and count(a) == 2 and count(b) == 1
             elif args.stage == "cost_accounting":

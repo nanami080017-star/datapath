@@ -18,19 +18,12 @@ struct XlsSharePass : public Pass {
     static bool select_once(Design *design, Module *module, bool estimate, bool rewrite_test)
     {
         ModWalker walker(design, module);
-        // A kept wire is observable for all candidates, even if it has no cell consumer.
-        for (auto wire : module->wires())
-            if (wire->get_bool_attribute(ID::keep))
-                for (auto bit : walker.sigmap(wire))
-                    if (bit.wire) walker.signal_outputs.insert(bit);
-
+        xls_share::Visibility visibility(walker);
         xls_share::RewriteSearch search(walker);
         if (!rewrite_test) {
-            xls_share::Visibility proof(walker);
-            xls_share::collapse_candidates(design, module, proof, search);
-            xls_share::lift_candidates(design, module, proof, search);
+            xls_share::collapse_candidates(design, module, visibility, search);
+            xls_share::lift_candidates(design, module, visibility, search);
         }
-        xls_share::Visibility visibility(walker);
         auto groups = xls_share::candidates(module, visibility, estimate || rewrite_test);
         log("XLS resource candidates=%d.\n", GetSize(groups));
         if (rewrite_test) {

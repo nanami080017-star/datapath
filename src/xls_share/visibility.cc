@@ -2,37 +2,35 @@
 
 USING_YOSYS_NAMESPACE
 namespace xls_share {
-Visibility::Visibility(ModWalker &walker) : walker(walker), sat(walker) {}
-
-int Visibility::control(SigBit bit)
+Visibility::Visibility(ModWalker &walker) : walker(walker), sat(walker)
 {
-    bit = walker.sigmap(bit);
-    int token = sat.importSigBit(bit);
-    controls[token] = bit;
-    return token;
+    for (auto wire : walker.module->wires())
+        if (wire->get_bool_attribute(ID::keep))
+            for (auto bit : walker.sigmap(wire))
+                if (bit.wire)
+                    walker.signal_outputs.insert(bit);
 }
 
-// This proof instance models 0/1/X with defined primary inputs.
+// All demand guards share a 0/1/X proof domain with binary primary inputs.
 std::optional<int> Visibility::defined_bit(SigBit bit)
 {
-    if (!undef_domain_valid)
-        return std::nullopt;
     bit = walker.sigmap(bit);
     if (!bit.wire) {
         if (bit == State::S0 || bit == State::S1)
-            return control(bit);
+            return bit == State::S1 ? ezSAT::CONST_TRUE : ezSAT::CONST_FALSE;
         return std::nullopt;
     }
-    if (walker.signal_inputs.count(bit))
-        return control(bit);
+    if (!undef_domain_valid)
+        return std::nullopt;
+    auto cached = defined_bits.find(bit);
+    if (cached != defined_bits.end())
+        return cached->second;
     if (!sat.satgen.model_undef) {
         sat.satgen.model_undef = true;
         for (auto input : walker.signal_inputs)
             sat.ez->assume(sat.ez->NOT(sat.satgen.importUndefSigBit(input)));
     }
-    int guard = control(bit);
-    if (defined_bits.count(guard))
-        return guard;
+    int guard = sat.importSigBit(bit);
     int previous = GetSize(sat.imported_cells);
     sat.prepare();
     int imported = GetSize(sat.imported_cells) - previous;
@@ -47,10 +45,10 @@ std::optional<int> Visibility::defined_bit(SigBit bit)
                         return std::nullopt;
                     }
     }
-    if (sat.ez->solve(sat.satgen.importUndefSigBit(bit)))
-        return std::nullopt;
-    defined_bits.insert(guard);
-    return guard;
+    if (!walker.signal_inputs.count(bit) && sat.ez->solve(sat.satgen.importUndefSigBit(bit)))
+        return defined_bits[bit] = std::nullopt;
+    controls[guard] = bit;
+    return defined_bits[bit] = guard;
 }
 
 int Visibility::of_bit(SigBit bit)
@@ -78,10 +76,11 @@ int Visibility::on_edge(Cell *cell, IdString port, int offset)
         if (port == ID::A) {
             std::vector<int> bits;
             for (auto s : select)
-                bits.push_back(control(s));
+                if (auto guard = defined_bit(s))
+                    bits.push_back(*guard);
             selected = sat.ez->NOT(sat.ez->expression(ezSAT::OpOr, bits));
         } else {
-            selected = control(select[offset / GetSize(y)]);
+            selected = defined_bit(select[offset / GetSize(y)]).value_or(ezSAT::CONST_TRUE);
         }
         return sat.ez->AND(condition, selected);
     }
@@ -102,12 +101,9 @@ int Visibility::on_edge(Cell *cell, IdString port, int offset)
             int observed = of_bit(y[pos]);
             // Recognize broadcast control masks and constant bits. A data word
             // from another arithmetic branch is kept as an ordinary consumer.
-            if ((mask[pos].wire && broadcast) || mask[pos] == State::S0 || mask[pos] == State::S1) {
-                int mask_bit = control(mask[pos]);
-                if (cell->type == ID($or))
-                    mask_bit = sat.ez->NOT(mask_bit);
-                observed = sat.ez->AND(observed, mask_bit);
-            }
+            if ((mask[pos].wire && broadcast) || mask[pos] == State::S0 || mask[pos] == State::S1)
+                if (auto mask_bit = defined_bit(mask[pos]))
+                    observed = sat.ez->AND(observed, cell->type == ID($or) ? sat.ez->NOT(*mask_bit) : *mask_bit);
             positions.push_back(observed);
         }
         return sat.ez->expression(ezSAT::OpOr, positions);
@@ -131,8 +127,7 @@ bool Visibility::disjoint(int a, int b)
     int both = sat.ez->AND(a, b);
     if (both == ezSAT::CONST_FALSE)
         return true;
-    sat.prepare();
-    return !sat.ez->solve(both);
+    return undef_domain_valid && !sat.ez->solve(both);
 }
 
 bool Visibility::exclusive(Cell *a, Cell *b)
@@ -271,13 +266,15 @@ bool specialize_once(Design *design, Module *module)
         bit = walker.sigmap(bit);
         if (!bit.wire)
             return bit.data;
-        int token = visibility.control(bit);
-        auto key = std::make_pair(condition, token);
+        auto token = visibility.defined_bit(bit);
+        if (!token)
+            return State::Sx;
+        auto key = std::make_pair(condition, *token);
         if (!implied.count(key)) {
             State value = State::Sx;
-            if (visibility.disjoint(condition, visibility.sat.ez->NOT(token)))
+            if (visibility.disjoint(condition, visibility.sat.ez->NOT(*token)))
                 value = State::S1;
-            else if (visibility.disjoint(condition, token))
+            else if (visibility.disjoint(condition, *token))
                 value = State::S0;
             implied[key] = value;
         }
