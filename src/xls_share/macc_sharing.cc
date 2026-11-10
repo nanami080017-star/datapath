@@ -137,7 +137,7 @@ static Macc merge_terms(Module *module, const Macc &a, const Macc &b,
     return merged;
 }
 
-Macc operation_macc(Cell *op, const SigMap &sigmap)
+Macc raw_operation_macc(Cell *op)
 {
     Macc input;
     if (op->type == ID($macc_v2)) {
@@ -154,8 +154,13 @@ Macc operation_macc(Cell *op, const SigMap &sigmap)
             input.terms.push_back({op->getPort(ID::B), {}, sign, sub});
         }
     }
-    int w = GetSize(op->getPort(ID::Y));
-    input.optimize(w);
+    return input;
+}
+
+Macc operation_macc(Cell *op, const SigMap &sigmap)
+{
+    auto input = raw_operation_macc(op);
+    input.optimize(GetSize(op->getPort(ID::Y)));
     for (auto &term : input.terms) {
         sigmap.apply(term.in_a);
         sigmap.apply(term.in_b);

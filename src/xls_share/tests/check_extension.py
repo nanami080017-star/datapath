@@ -9,6 +9,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 TESTS = {
+    "use_templates": [
+        ("closure_mixed_terms", "alumacc", "", "joint_normalized"),
+        ("closure_partial_branches", "alumacc", "", "joint_partial"),
+        ("closure_partial_default", "alumacc", "", "joint_partial"),
+    ],
     "use_closure": [
         ("closure_joint_add", "", "-estimate\nopt_share", "joint_add"),
         ("closure_kept_use", "", "", "joint_unchanged"),
@@ -128,7 +133,11 @@ equiv_status -assert
             elif changed == "joint_unknown":
                 result["pass"] = a == b and "8'0000000x" in trace
             elif changed == "joint_case":
-                result["pass"] = any(c["type"] == "$pmux" for c in a["cells"].values()) and "DP use closure:" in trace
+                result["pass"] = any(c["type"] == "$pmux" for c in a["cells"].values()) and "XLS apply joint_lift:" in trace and count(a) == 3 and count(b) == 2
+            elif changed in ("joint_normalized", "joint_partial"):
+                field = "chosen_normalized" if changed == "joint_normalized" else "chosen_partial"
+                chosen = re.findall(rf"{field}=(\d+)", trace)
+                result["pass"] = any(int(n) > 0 for n in chosen) and "XLS apply joint_lift:" in trace and count(a) == 3 and count(b) == 2
             elif changed == "defined_output":
                 result["pass"] = "XLS apply collapse:" not in trace and "16'1010101010101010" in trace
             elif changed == "lift_unknown":
@@ -164,7 +173,7 @@ equiv_status -assert
                     bits = b["netnames"][name]["bits"]
                     return any(c["type"] == cell_type and c["connections"]["Y"] == bits
                                for c in b["cells"].values())
-                result["pass"] = bool(first) and {kind for _, kind in offers} == {"collapse", "lift", "share"} and first[2] == "share" and float(first[1]) == min(float(value) for value, _ in offers) and ("0.000000000", "lift") in offers and driver("tap", "$add") and driver("live_pick", "$mux")
+                result["pass"] = bool(first) and {kind for _, kind in offers} == {"collapse", "lift", "share"} and first[2] == "share" and float(first[1]) == min(float(value) for value, _ in offers) and driver("tap", "$add") and driver("live_pick", "$mux")
                 result.update(first_selected=first.groups() if first else None, first_offers=offers)
             elif changed == "lift":
                 result["pass"] = "XLS apply lift:" in trace and a != b

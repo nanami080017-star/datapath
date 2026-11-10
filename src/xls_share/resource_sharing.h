@@ -31,6 +31,7 @@ struct RewriteSearch {
 
 std::vector<Group> candidates(Yosys::Module *, Visibility &, bool report);
 std::unique_ptr<Rewrite> make_share(Yosys::Module *, Visibility &, const Group &);
+Yosys::Macc raw_operation_macc(Yosys::Cell *);
 Yosys::Macc operation_macc(Yosys::Cell *, const Yosys::SigMap &);
 Yosys::Cell *share_arithmetic(Yosys::Module *, Visibility &, const std::vector<Yosys::Cell *> &);
 Area local_area_change(Rewrite &, const Yosys::ModWalker &);

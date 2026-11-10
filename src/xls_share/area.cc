@@ -328,7 +328,7 @@ void Rewrite::apply(Design *design, Module *module)
 {
     dict<Wire *, Wire *> wires;
     for (auto wire : patch.wires())
-        wires[wire] = module->addWire(wire->name, wire);
+        wires[wire] = module->addWire(module->uniquify(wire->name), wire);
     auto translate = [&](SigSpec signal) {
         signal.rewrite_wires([&](Wire *&wire) {
             auto it = wires.find(wire);
@@ -337,7 +337,7 @@ void Rewrite::apply(Design *design, Module *module)
         return signal;
     };
     for (auto cell : patch.cells()) {
-        auto added = module->addCell(cell->name, cell);
+        auto added = module->addCell(module->uniquify(cell->name), cell);
         for (const auto &port : cell->connections())
             added->setPort(port.first, translate(port.second));
     }

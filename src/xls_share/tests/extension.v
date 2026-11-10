@@ -233,3 +233,37 @@ module closure_unknown_control(input [7:0] a,b,c,d,e,f, input s,t,
     assign y = select ? p : q;
     assign z = t ? q : r;
 endmodule
+
+module closure_mixed_terms(input [3:0] a,b,c,d,k, input s,t, output [7:0] y,z);
+    wire [7:0] p=a*b, q=a*c-k, r=a*d;
+    assign y = s ? p : q;
+    assign z = t ? q : r;
+endmodule
+
+module closure_partial_branches(input [3:0] a,b,c,d, input [7:0] other,
+                               input [1:0] s, input t, output reg [7:0] y,
+                               output [7:0] z);
+    wire [7:0] p=a*b, q=a*c, r=a*d;
+    always @* begin
+        case (s)
+          2'd0: y = p;
+          2'd1: y = q;
+          default: y = other;
+        endcase
+    end
+    assign z = t ? q : r;
+endmodule
+
+module closure_partial_default(input [3:0] a,b,c,d, input [7:0] other,
+                              input [1:0] s, input t, output reg [7:0] y,
+                              output [7:0] z);
+    wire [7:0] p=a*b, q=a*c, r=a*d;
+    always @* begin
+        case (s)
+          2'd0: y = p;
+          2'd1: y = other;
+          default: y = q;
+        endcase
+    end
+    assign z = t ? q : r;
+endmodule
