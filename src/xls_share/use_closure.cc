@@ -244,13 +244,8 @@ static std::optional<UseEdit> match_edit(Design *design, Module *module,
         edit = std::move(candidate);
     }
 
-    int active = ezSAT::CONST_FALSE;
-    for (auto bit : map(mux->getPort(ID::S))) {
-        auto guard = proof.defined_bit(bit);
-        if (!guard || !proof.disjoint(active, *guard))
-            return std::nullopt;
-        active = proof.sat.ez->OR(active, *guard);
-    }
+    if (!proof.parallel_select(mux->getPort(ID::S)))
+        return std::nullopt;
     return edit;
 }
 

@@ -4,11 +4,6 @@ PRIVATE_NAMESPACE_BEGIN
 struct XlsSharePass : public Pass {
     XlsSharePass() : Pass("opt_share", "datapath_logic XLS sharing adaptation") {}
     bool replace_existing_pass() const override { return true; }
-    void run_register() override {
-        auto original = pass_register.at(pass_name);
-        Pass::run_register();
-        pass_register.emplace("xls_share_original", original);
-    }
     void help() override {
         log("\n    opt_share [-estimate|-rewrite-test] [selection]\n\n");
         log("Select the smallest negative area change among legal selector and sharing rewrites.\n");
@@ -22,6 +17,7 @@ struct XlsSharePass : public Pass {
         xls_share::RewriteSearch search(walker);
         if (!rewrite_test) {
             xls_share::collapse_candidates(design, module, visibility, search);
+            xls_share::common_operand_candidates(design, module, visibility, search);
             xls_share::lift_candidates(design, module, visibility, search);
         }
         auto groups = xls_share::candidates(module, visibility, estimate || rewrite_test);
@@ -51,8 +47,6 @@ struct XlsSharePass : public Pass {
         bool rewrite_test = args.size() > 1 && args[1] == "-rewrite-test";
         bool diagnostic = estimate || rewrite_test;
         extra_args(args, diagnostic ? 2 : 1, design);
-        if (!diagnostic)
-            Pass::call(design, "xls_share_original");
         for (auto module : design->selected_modules()) {
             if (diagnostic) {
                 if (select_once(design, module, estimate, rewrite_test))

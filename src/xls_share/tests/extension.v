@@ -286,3 +286,8 @@ module closure_signed_terms(input signed [3:0] a,c,d,k,
     assign y = s ? p : q;
     assign z = t ? q : r;
 endmodule
+
+module replacement_slice(input [7:0] a, b, c, input s, u, v, output [4:0] y);
+    wire [7:0] p = a + b, q = a + c;
+    assign y = s ? {u, p[5:2]} : {v, q[5:2]};
+endmodule

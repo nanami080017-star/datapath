@@ -122,6 +122,18 @@ int Visibility::of_cell(Cell *cell)
     return sat.ez->expression(ezSAT::OpOr, bits);
 }
 
+bool Visibility::parallel_select(const SigSpec &select)
+{
+    int active = ezSAT::CONST_FALSE;
+    for (auto bit : select) {
+        auto guard = defined_bit(bit);
+        if (!guard || !disjoint(active, *guard))
+            return false;
+        active = sat.ez->OR(active, *guard);
+    }
+    return true;
+}
+
 bool Visibility::disjoint(int a, int b)
 {
     int both = sat.ez->AND(a, b);

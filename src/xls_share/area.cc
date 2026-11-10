@@ -1,5 +1,6 @@
 #include "resource_sharing.h"
 #include "area_model.h"
+#include "kernel/cost.h"
 #include <set>
 #include <tuple>
 USING_YOSYS_NAMESPACE
@@ -84,6 +85,13 @@ struct BitCost {
         if (a == 0 || a == b) return b;
         return make(2, a, b, 0, characterized::or2);
     }
+    int xor_bit(int a, int b) {
+        if (a > b) std::swap(a, b);
+        if (a == b) return 0;
+        if (a == 0) return b;
+        if (a == 1) return inv(b);
+        return make(4, a, b, 0, characterized::xor2);
+    }
     int reduce(std::vector<int> values, bool is_and) {
         std::sort(values.begin(), values.end());
         values.erase(std::unique(values.begin(), values.end()), values.end());
@@ -108,7 +116,6 @@ struct BitCost {
 // and cross-cell ABC rewriting are deliberately outside this additive model.
 static Area arithmetic_area(Cell *cell, const SigMap &sigmap, BitCost &cost, std::vector<int> &roots)
 {
-    auto macc = operation_macc(cell, sigmap);
     int width = GetSize(cell->getPort(ID::Y));
     log_assert(width <= characterized::max_width);
     Area area = 0;
@@ -130,29 +137,44 @@ static Area arithmetic_area(Cell *cell, const SigMap &sigmap, BitCost &cost, std
         for (int i = 0; i < width; ++i)
             add_bit(subtract ? cost.inv(value[i]) : value[i], i);
     };
-    for (auto &term : macc.terms) {
-        auto a = bits(term.in_a), b = bits(term.in_b);
-        if (b.empty()) {
-            add_row(a, term.is_signed, term.do_subtract);
-            continue;
-        }
-        if (a.size() < b.size()) std::swap(a, b);
-        a.resize(width, term.is_signed ? a.back() : 0);
-        if (GetSize(b) > width) b.resize(width);
-        for (int i = 0; i < GetSize(b); ++i) {
-            bool negative_row = term.is_signed && i+1 == GetSize(b);
-            std::vector<int> row(width, 0);
-            for (int j = i; j < width; ++j)
-                if (b[i] != 0)
-                    row[j] = cost.both(negative_row ? cost.inv(a[j]) : a[j], b[i]);
-            add_row(row, false, term.do_subtract);
-            if (negative_row) {
-                std::vector<int> correction(width, 0);
-                correction[i] = b[i];
-                add_row(correction, false, term.do_subtract);
+    if (cell->type == ID($alu) && !sigmap(cell->getPort(ID::BI)).is_fully_def()) {
+        bool sign = cell->getParam(ID::A_SIGNED).as_bool() &&
+                    cell->getParam(ID::B_SIGNED).as_bool();
+        auto a = bits(sigmap(cell->getPort(ID::A)));
+        auto b = bits(sigmap(cell->getPort(ID::B)));
+        b.resize(width, sign ? b.back() : 0);
+        int invert = cost.input(cell->getPort(ID::BI)[0]);
+        for (int &bit : b)
+            bit = cost.xor_bit(bit, invert);
+        add_row(std::move(a), sign, false);
+        add_row(std::move(b), false, false);
+        add_bit(cost.input(cell->getPort(ID::CI)[0]), 0);
+    } else {
+        auto macc = operation_macc(cell, sigmap);
+        for (auto &term : macc.terms) {
+            auto a = bits(term.in_a), b = bits(term.in_b);
+            if (b.empty()) {
+                add_row(a, term.is_signed, term.do_subtract);
+                continue;
             }
-            for (int j = width-1; j > 0; --j) a[j] = a[j-1];
-            a[0] = 0;
+            if (a.size() < b.size()) std::swap(a, b);
+            a.resize(width, term.is_signed ? a.back() : 0);
+            if (GetSize(b) > width) b.resize(width);
+            for (int i = 0; i < GetSize(b); ++i) {
+                bool negative_row = term.is_signed && i+1 == GetSize(b);
+                std::vector<int> row(width, 0);
+                for (int j = i; j < width; ++j)
+                    if (b[i] != 0)
+                        row[j] = cost.both(negative_row ? cost.inv(a[j]) : a[j], b[i]);
+                add_row(row, false, term.do_subtract);
+                if (negative_row) {
+                    std::vector<int> correction(width, 0);
+                    correction[i] = b[i];
+                    add_row(correction, false, term.do_subtract);
+                }
+                for (int j = width-1; j > 0; --j) a[j] = a[j-1];
+                a[0] = 0;
+            }
         }
     }
     // A duplicate bit in one column carries to the next column (x+x=2x).
@@ -198,14 +220,19 @@ static void account_logic(Cell *cell, const SigMap &sigmap, BitCost &cost)
     if (cell->type == ID($not)) {
         for (int i = 0; i < GetSize(a); ++i)
             cost.bind(y[i], cost.inv(a[i]));
+    } else if (cell->type == ID($concat)) {
+        auto b = port(ID::B);
+        a.insert(a.end(), b.begin(), b.end());
+        for (int i = 0; i < GetSize(y); ++i)
+            cost.bind(y[i], i < GetSize(a) ? a[i] : 0);
     } else if (cell->type.in(ID($reduce_and), ID($reduce_or))) {
         cost.bind(y[0], cost.reduce(a, cell->type == ID($reduce_and)));
     } else {
-        log_assert(cell->type.in(ID($mux), ID($pmux)));
+        log_assert(cell->type.in(ID($mux), ID($pmux), ID($_MUX_)));
         auto b = port(ID::B), s = port(ID::S);
         int width = GetSize(a);
         for (int i = 0; i < width; ++i) {
-            if (cell->type == ID($mux)) {
+            if (cell->type != ID($pmux)) {
                 cost.bind(y[i], cost.mux(a[i], b[i], s[0]));
                 continue;
             }
@@ -253,11 +280,24 @@ static Area network_area(const std::vector<Cell *> &cells, const SigMap &sigmap,
                     if (driver != drivers.end()) visit(driver->second);
                 }
 
-        if (cell->type.in(ID($mux), ID($pmux), ID($not), ID($reduce_and), ID($reduce_or))) {
+        if (cell->type.in(ID($mux), ID($pmux), ID($_MUX_), ID($not), ID($concat),
+                          ID($reduce_and), ID($reduce_or))) {
             account_logic(cell, sigmap, cost);
         } else {
             std::vector<int> inputs;
-            Area area = arithmetic_area(cell, sigmap, cost, inputs);
+            Area area;
+            if (cell->type.in(ID($add), ID($sub), ID($mul), ID($macc_v2), ID($alu)) &&
+                GetSize(cell->getPort(ID::Y)) <= characterized::max_width) {
+                area = arithmetic_area(cell, sigmap, cost, inputs);
+            } else {
+                // CellCosts counts approximate gates for the original pass's
+                // other operator types. Use one characterized AND per unit.
+                area = CellCosts(nullptr).get(cell) * characterized::and2;
+                for (const auto &port : cell->connections())
+                    if (cell->input(port.first))
+                        for (auto bit : sigmap(port.second))
+                            inputs.push_back(cost.input(bit));
+            }
             int operation = cost.node(area, inputs);
             for (auto bit : sigmap(cell->getPort(ID::Y)))
                 cost.bind(bit, cost.node(0, std::array<int, 1>{operation}));
@@ -289,7 +329,7 @@ static std::pair<Area, Area> estimate(Rewrite &rewrite, const ModWalker &walker)
         if (uses == walker.signal_consumers.end()) continue;
         for (auto use : uses->second) {
             auto cell = use.cell;
-            if (!cell->type.in(ID($mux), ID($pmux)) || !region.insert(cell).second) continue;
+            if (!cell->type.in(ID($mux), ID($pmux), ID($_MUX_)) || !region.insert(cell).second) continue;
             old_cells.push_back(cell);
             new_cells.push_back(cell);
             for (auto out : sigmap(cell->getPort(ID::Y))) pending.push_back(out);

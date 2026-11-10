@@ -19,6 +19,7 @@ struct Visibility {
     int of_bit(Yosys::SigBit bit);
     int on_edge(Yosys::Cell *cell, Yosys::IdString port, int offset);
     int of_cell(Yosys::Cell *cell);
+    bool parallel_select(const Yosys::SigSpec &);
     bool disjoint(int a, int b);
     bool exclusive(Yosys::Cell *a, Yosys::Cell *b);
     const Yosys::pool<int> &required_literals(int expression);

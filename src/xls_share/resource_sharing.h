@@ -37,5 +37,6 @@ Yosys::Cell *share_arithmetic(Yosys::Module *, Visibility &, const std::vector<Y
 Area local_area_change(Rewrite &, const Yosys::ModWalker &);
 Area local_operator_area(Yosys::Cell *, const Yosys::ModWalker &);
 void collapse_candidates(Yosys::Design *, Yosys::Module *, Visibility &, RewriteSearch &);
+void common_operand_candidates(Yosys::Design *, Yosys::Module *, Visibility &, RewriteSearch &);
 void lift_candidates(Yosys::Design *, Yosys::Module *, Visibility &, RewriteSearch &);
 }

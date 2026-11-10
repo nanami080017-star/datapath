@@ -2,9 +2,10 @@
 
 ## 当前实现
 
-需求证明域、按使用端后移和配对结果见 docs/XLS迁移任务书.md 第十四、十五节。
-插件先调用原版 opt_share，再执行逐使用边特化。选择链折叠、按使用端联合后移和整运算器共享
-在同一轮比较局部面积增量。提交最低的严格负增量候选后重建分析。run.py 最后执行一次默认 ABC 映射。
+需求证明域、按使用端后移和独立替代记录见 docs/XLS迁移任务书.md 第十四至十六节。
+加载插件时，由插件独立接管 opt_share。逐使用边特化后，公共操作数合并、选择链折叠、按使用端
+联合后移和整运算器共享在同一轮比较局部面积增量。提交最低的严格负增量候选后重建分析。
+run.py 最后执行一次默认 ABC 映射。原版基线通过不加载插件取得。
 
 实现目录：/hpc2hdd/home/haoyuetian/datapath_logic/src/xls_share。
 第二阶段证据：/hpc2hdd/home/haoyuetian/datapath_logic/run/20261109_xls_stage2。
@@ -44,6 +45,7 @@ opt_share -estimate 输出合法组和面积估计。
 |---|---|
 | pass.cc | 同名 opt_share 注册、按原位置和选区执行 |
 | select_lifting.cc、operations.h | 运算语义、参数兼容、依赖查询和选择链折叠 |
+| common_operand.cc | 公共操作数分组、选择器内结果切片和混合加减合并 |
 | use_closure.cc | 使用端改写、MACC 项对齐、部分 PMUX、最大权闭包和联合候选构造 |
 | visibility.{h,cc} | 全部使用条件、SAT 互斥、逐使用边条件特化和共享控制简化 |
 | resource_sharing.{h,cc} | 兼容图、首个兼容批次、全输入依赖与全部输出重连 |

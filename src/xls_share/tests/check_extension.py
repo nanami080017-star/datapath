@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 TESTS = {
+    "replacement": [("replacement_slice", "", "", "replacement")],
     "use_signed_terms": [("closure_signed_terms", "alumacc", "", "joint_normalized")],
     "upper_x": [("closure_upper_unknown", "", "", "2'x")],
     "use_templates": [
@@ -132,6 +133,9 @@ equiv_status -assert
                 result["pass"] = bool(single and offer) and int(single[1]) < 0 and float(offer[1]) < 0 and "XLS apply joint_lift:" in trace and count(a) == 3 and count(b) == 2
                 result["best_single_gain_ticks"] = int(single[1]) if single else None
                 result["joint_delta"] = float(offer[1]) if offer else None
+            elif changed == "replacement":
+                result["original_pass_ran"] = "Executing OPT_SHARE pass." in trace
+                result["pass"] = count(a) == 2 and count(b) == 1 and not result["original_pass_ran"]
             elif changed == "joint_unchanged":
                 result["pass"] = a == b and count(b) == 3 and "XLS apply joint_lift:" not in trace
             elif changed == "joint_unknown":
