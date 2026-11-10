@@ -311,6 +311,19 @@ static std::pair<Area, Area> estimate(Rewrite &rewrite, const ModWalker &walker)
             network_area(new_cells, sigmap, roots, after)};
 }
 
+Area local_area_change(Rewrite &rewrite, const ModWalker &walker)
+{
+    auto [before, after] = estimate(rewrite, walker);
+    return after - before;
+}
+
+Area local_operator_area(Cell *cell, const ModWalker &walker)
+{
+    BitCost cost;
+    auto output = walker.sigmap(cell->getPort(ID::Y));
+    return network_area({cell}, walker.sigmap, pool<SigBit>(output.begin(), output.end()), cost);
+}
+
 void Rewrite::apply(Design *design, Module *module)
 {
     dict<Wire *, Wire *> wires;

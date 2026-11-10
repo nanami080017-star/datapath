@@ -198,3 +198,38 @@ module specialize_case_eq(input r, input [7:0] a, b, d, output [7:0] y);
     wire [7:0] t = ((r | 1'bx) === 1'b0) ? a : b;
     assign y = r ? d : t;
 endmodule
+
+module closure_joint_add(input [7:0] a,b,c,d,e,f, input s,t, output [7:0] y,z);
+    wire [7:0] p=a+b, q=c+d, r=e+f;
+    assign y = s ? p : q;
+    assign z = t ? q : r;
+endmodule
+
+module closure_kept_use(input [7:0] a,b,c,d,e,f, input s,t, output [7:0] y,z,tap);
+    wire [7:0] p=a+b, q=c+d, r=e+f;
+    assign y = s ? p : q;
+    assign z = t ? q : r;
+    assign tap = q;
+endmodule
+
+module closure_signed_case(input signed [3:0] a,b,c,d,e,f,
+                           input [1:0] s, input t, output reg signed [7:0] y,
+                           output signed [7:0] z);
+    wire signed [7:0] p=a*b, q=c*d, r=e*f;
+    always @* begin
+        case (s)
+          2'd0: y = p;
+          2'd1: y = q;
+          default: y = r;
+        endcase
+    end
+    assign z = t ? q : r;
+endmodule
+
+module closure_unknown_control(input [7:0] a,b,c,d,e,f, input s,t,
+                               output [7:0] y,z);
+    wire select = s | 1'bx;
+    wire [7:0] p=a+b, q=c+d, r=e+f;
+    assign y = select ? p : q;
+    assign z = t ? q : r;
+endmodule

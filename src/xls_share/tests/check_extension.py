@@ -9,6 +9,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 TESTS = {
+    "use_closure": [
+        ("closure_joint_add", "", "-estimate\nopt_share", "joint_add"),
+        ("closure_kept_use", "", "", "joint_unchanged"),
+        ("closure_signed_case", "alumacc", "", "joint_case"),
+        ("closure_unknown_control", "", "", "joint_unknown"),
+    ],
     "defined_uses": [
         ("share_hidden_x", "", "", "16'0000000000000000"),
         ("specialize_case_eq", "", "", "8'10101010"),
@@ -41,7 +47,7 @@ TESTS = {
     "conditional": [("conditional_edge", "", "", "conditional"), ("conditional_no_imply", "", "", "unchanged")],
     "width": [("width_mul", "", "-rewrite-test", True), ("width_macc", "alumacc", "-rewrite-test", True), ("mixed_add_sub", "", "-rewrite-test", True)],
     "nested": [("lift_nested_identity", "", "", "lift")],
-    "lifting": [(n, "", "", "lift") for n in ["lift_commute", "lift_identity_add", "lift_identity_sub"]] + [("lift_noncommute", "", "", "unlifted")],
+    "lifting": [(n, "", "", "lift") for n in ["lift_commute", "lift_identity_add", "lift_identity_sub"]] + [("lift_noncommute", "", "", "lift")],
     "macc": [
         ("macc_product", "alumacc", "-rewrite-test", True),
         ("macc_dependency", "alumacc", "-estimate", "dependency"),
@@ -59,6 +65,7 @@ def main():
     for name, prepare, action, changed in TESTS[args.stage]:
         before, after = args.out / (name + "_before.json"), args.out / (name + "_after.json")
         observe = {
+            "joint_unknown": "eval -set a 0 -set b 0 -set c 1 -set d 0 -set e 0 -set f 0 -set s 0 -set t 0 -show y",
             "defined_output": "eval -set p 0 -set b 16'h5555 -set d 16'haaaa -show y",
             "lift_unknown": "eval -set a 8'h0 -set b 8'h2 -show y",
             "identity_unknown": "eval -set s 0 -set p 0 -set u 7'b1010101 -set b 4'd2 -show y",
@@ -67,7 +74,7 @@ def main():
             "share_hidden_x": "eval -set r 0 -set a 0 -set b 1 -set c 1 -set d 0 -show y",
             "specialize_case_eq": "eval -set r 0 -set a 8'h55 -set b 8'haa -set d 8'hff -show y",
         }.get(name)
-        process = "proc -noopt" if probe else "proc"
+        process = "proc -noopt" if probe or changed == "joint_unknown" else "proc"
         simplify = "" if observe or probe else "opt_expr"
         probe_outputs = f"select gold\n{probe}\nselect gate\n{probe}\nselect *" if probe else ""
         lower = probe_outputs if name == "specialize_case_eq" else f"techmap\nopt_clean\n{probe_outputs}"
@@ -110,7 +117,19 @@ equiv_status -assert
             count = lambda m: sum(c["type"] in ("$macc_v2", "$add", "$sub", "$mul", "$alu")
                                   for c in m["cells"].values())
             result.update(before_ops=count(a), after_ops=count(b))
-            if changed == "defined_output":
+            if changed == "joint_add":
+                single = re.search(r"best_single_gain=(-?\d+)", trace)
+                offer = re.search(r"delta=(-?\d+(?:\.\d+)?) kind=joint_lift\.", trace)
+                result["pass"] = bool(single and offer) and int(single[1]) < 0 and float(offer[1]) < 0 and "XLS apply joint_lift:" in trace and count(a) == 3 and count(b) == 2
+                result["best_single_gain_ticks"] = int(single[1]) if single else None
+                result["joint_delta"] = float(offer[1]) if offer else None
+            elif changed == "joint_unchanged":
+                result["pass"] = a == b and count(b) == 3 and "XLS apply joint_lift:" not in trace
+            elif changed == "joint_unknown":
+                result["pass"] = a == b and "8'0000000x" in trace
+            elif changed == "joint_case":
+                result["pass"] = any(c["type"] == "$pmux" for c in a["cells"].values()) and "DP use closure:" in trace
+            elif changed == "defined_output":
                 result["pass"] = "XLS apply collapse:" not in trace and "16'1010101010101010" in trace
             elif changed == "lift_unknown":
                 result["pass"] = "XLS apply lift:" not in trace and "8'000000x0" in trace
@@ -147,8 +166,6 @@ equiv_status -assert
                                for c in b["cells"].values())
                 result["pass"] = bool(first) and {kind for _, kind in offers} == {"collapse", "lift", "share"} and first[2] == "share" and float(first[1]) == min(float(value) for value, _ in offers) and ("0.000000000", "lift") in offers and driver("tap", "$add") and driver("live_pick", "$mux")
                 result.update(first_selected=first.groups() if first else None, first_offers=offers)
-            elif changed == "unlifted":
-                result["pass"] = "XLS apply lift:" not in trace
             elif changed == "lift":
                 result["pass"] = "XLS apply lift:" in trace and a != b
             elif changed == "estimate_selection":

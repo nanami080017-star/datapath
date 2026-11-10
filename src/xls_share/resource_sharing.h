@@ -33,6 +33,8 @@ std::vector<Group> candidates(Yosys::Module *, Visibility &, bool report);
 std::unique_ptr<Rewrite> make_share(Yosys::Module *, Visibility &, const Group &);
 Yosys::Macc operation_macc(Yosys::Cell *, const Yosys::SigMap &);
 Yosys::Cell *share_arithmetic(Yosys::Module *, Visibility &, const std::vector<Yosys::Cell *> &);
+Area local_area_change(Rewrite &, const Yosys::ModWalker &);
+Area local_operator_area(Yosys::Cell *, const Yosys::ModWalker &);
 void collapse_candidates(Yosys::Design *, Yosys::Module *, Visibility &, RewriteSearch &);
 void lift_candidates(Yosys::Design *, Yosys::Module *, Visibility &, RewriteSearch &);
 }
