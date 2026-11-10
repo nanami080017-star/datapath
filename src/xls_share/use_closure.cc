@@ -66,7 +66,7 @@ static void bind_raw(UseEdit &edit, const std::vector<Cell *> &ops, const SigMap
         align_common(edit, ID::B, map(base->getPort(ID::B)), swap);
 }
 
-static std::vector<SelectedTerm> bind_macc(const std::vector<Cell *> &ops, int width, const SigMap &map)
+static std::vector<SelectedTerm> bind_macc(const std::vector<Cell *> &ops, const SigMap &map)
 {
     using Terms = std::vector<Macc::term_t>;
     // Addition and subtraction are independent signed residue classes.
@@ -74,8 +74,9 @@ static std::vector<SelectedTerm> bind_macc(const std::vector<Cell *> &ops, int w
     std::map<std::tuple<bool, bool, bool>, std::vector<Terms>> classes;
     for (int i = 0; i < GetSize(ops); ++i) {
         for (auto term : raw_operation_macc(ops[i]).terms) {
-            term.in_a = map(term.in_a.extract(0, std::min(width, GetSize(term.in_a))));
-            term.in_b = map(term.in_b.extract(0, std::min(width, GetSize(term.in_b))));
+            // SatGen tracks undefinedness across the complete operand.
+            term.in_a = map(term.in_a);
+            term.in_b = map(term.in_b);
             if (!term.in_b.empty() &&
                 (GetSize(term.in_b) > GetSize(term.in_a) ||
                  (GetSize(term.in_b) == GetSize(term.in_a) && term.in_b < term.in_a)))
@@ -219,8 +220,8 @@ static std::optional<UseEdit> match_edit(Design *design, Module *module,
             auto op = arms[i];
             if (!op)
                 continue;
-            // ALU Y propagates undefined bits even above Y_WIDTH. MACC
-            // truncates those operand bits by its defined RTLIL semantics.
+            // ALU propagates undefined upper operand bits in simlib, while
+            // MACC evaluates the low Y_WIDTH bits there.
             if (op->type != ID($macc_v2) &&
                 (GetSize(op->getPort(ID::A)) > width || GetSize(op->getPort(ID::B)) > width))
                 continue;
@@ -236,7 +237,7 @@ static std::optional<UseEdit> match_edit(Design *design, Module *module,
                         [&](Cell *op) { return same_template(op, candidate.op); })) {
             bind_raw(candidate, ops, map);
         } else {
-            candidate.terms = bind_macc(ops, width, map);
+            candidate.terms = bind_macc(ops, map);
         }
         if (candidate.moved.size() == arms.size())
             candidate.moved.clear();

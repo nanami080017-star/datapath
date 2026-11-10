@@ -14,11 +14,17 @@ static bool has_output(const ModWalker &walker, const SigSpec &bits)
 
 bool eligible(Cell *cell, const ModWalker &walker)
 {
-    if (cell->get_bool_attribute(ID::keep))
+    if (cell->get_bool_attribute(ID::keep) ||
+        !cell->type.in(ID($add), ID($sub), ID($mul), ID($macc_v2), ID($alu)))
         return false;
-    if (cell->type.in(ID($add), ID($sub), ID($mul)))
-        return true;
-    if (cell->type == ID($macc_v2))
+    // maccmap can propagate an explicit X to the whole output before
+    // expanding the operands. Keep that observable literal in place.
+    for (const auto &port : cell->connections())
+        if (walker.ct.cell_input(cell->type, port.first))
+            for (auto bit : walker.sigmap(port.second))
+                if (!bit.wire && bit != State::S0 && bit != State::S1)
+                    return false;
+    if (cell->type.in(ID($add), ID($sub), ID($mul), ID($macc_v2)))
         return true;
     if (cell->type == ID($alu)) {
         auto ci = cell->getPort(ID::CI), bi = cell->getPort(ID::BI);

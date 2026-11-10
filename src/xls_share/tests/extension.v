@@ -267,3 +267,14 @@ module closure_partial_default(input [3:0] a,b,c,d, input [7:0] other,
     end
     assign z = t ? q : r;
 endmodule
+
+module closure_upper_unknown(input [1:0] a,b, input s, output [1:0] y);
+    wire [1:0] p,q;
+    \$macc_v2 #(.NPRODUCTS(1), .NADDENDS(0), .C_WIDTHS(1'bx), .C_SIGNED(1'bx), .ADDEND_NEGATED(1'bx), .A_WIDTHS(16'd3), .B_WIDTHS(16'd2),
+               .A_SIGNED(1'b0), .B_SIGNED(1'b0), .PRODUCT_NEGATED(1'b0),
+               .Y_WIDTH(2)) p_mul(.A({1'bx,a}), .B(b), .C(), .Y(p));
+    \$macc_v2 #(.NPRODUCTS(1), .NADDENDS(0), .C_WIDTHS(1'bx), .C_SIGNED(1'bx), .ADDEND_NEGATED(1'bx), .A_WIDTHS(16'd2), .B_WIDTHS(16'd2),
+               .A_SIGNED(1'b0), .B_SIGNED(1'b0), .PRODUCT_NEGATED(1'b0),
+               .Y_WIDTH(2)) q_mul(.A(a), .B(b), .C(), .Y(q));
+    assign y = s ? p : q;
+endmodule

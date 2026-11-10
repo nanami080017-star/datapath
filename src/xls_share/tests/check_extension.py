@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 TESTS = {
+    "upper_x": [("closure_upper_unknown", "", "", "2'x")],
     "use_templates": [
         ("closure_mixed_terms", "alumacc", "", "joint_normalized"),
         ("closure_partial_branches", "alumacc", "", "joint_partial"),
@@ -76,6 +77,7 @@ def main():
             "identity_unknown": "eval -set s 0 -set p 0 -set u 7'b1010101 -set b 4'd2 -show y",
         }.get(changed, "")
         probe = {
+            "closure_upper_unknown": "eval -set a 1 -set b 1 -set s 1 -show y",
             "share_hidden_x": "eval -set r 0 -set a 0 -set b 1 -set c 1 -set d 0 -show y",
             "specialize_case_eq": "eval -set r 0 -set a 8'h55 -set b 8'haa -set d 8'hff -show y",
         }.get(name)
@@ -83,7 +85,8 @@ def main():
         simplify = "" if observe or probe else "opt_expr"
         probe_outputs = f"select gold\n{probe}\nselect gate\n{probe}\nselect *" if probe else ""
         lower = probe_outputs if name == "specialize_case_eq" else f"techmap\nopt_clean\n{probe_outputs}"
-        script = f"""read_verilog {ROOT}/src/xls_share/tests/extension.v
+        frontend = "read_verilog -icells" if args.stage == "upper_x" else "read_verilog"
+        script = f"""{frontend} {ROOT}/src/xls_share/tests/extension.v
 hierarchy -top {name}
 {process}
 {simplify}
