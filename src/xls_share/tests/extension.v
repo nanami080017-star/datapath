@@ -278,3 +278,11 @@ module closure_upper_unknown(input [1:0] a,b, input s, output [1:0] y);
                .Y_WIDTH(2)) q_mul(.A(a), .B(b), .C(), .Y(q));
     assign y = s ? p : q;
 endmodule
+
+module closure_signed_terms(input signed [3:0] a,c,d,k,
+                            input signed [2:0] b, input s,t,
+                            output signed [7:0] y,z);
+    wire signed [7:0] p=a*b, q=a*c-k, r=a*d;
+    assign y = s ? p : q;
+    assign z = t ? q : r;
+endmodule

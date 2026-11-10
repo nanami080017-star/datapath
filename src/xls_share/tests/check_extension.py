@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 TESTS = {
+    "use_signed_terms": [("closure_signed_terms", "alumacc", "", "joint_normalized")],
     "upper_x": [("closure_upper_unknown", "", "", "2'x")],
     "use_templates": [
         ("closure_mixed_terms", "alumacc", "", "joint_normalized"),
