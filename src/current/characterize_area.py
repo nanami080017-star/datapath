@@ -15,7 +15,7 @@ LIB = ROOT / "benchmarks/rtl/MutexShare-Case-Set/lib/gscl45nm.lib"
 
 def write_area_header(model_path):
     model = json.loads(model_path.read_text(), parse_float=Decimal)
-    max_width, area = model["max_width"], model["area"]
+    area = model["area"]
     # Yosys stat -json writes six decimal places for Liberty area.
     scale = 10**6
 
@@ -31,12 +31,9 @@ def write_area_header(model_path):
               "#pragma once", "#include <cstdint>",
               "namespace xls_share { namespace characterized {",
               f"inline constexpr int scale = {scale};"]
-    for name in ("inv", "and2", "or2", "xor2", "mux2", "fa"):
+    for name in ("inv", "and2", "or2", "xor2", "mux2"):
         header.append(f"inline constexpr std::int64_t {name} = {units(name)};")
-    header += [f"inline constexpr int max_width = {max_width};",
-               "inline constexpr std::int64_t add[] = {0, " +
-               ", ".join(units(f"add{w}") for w in range(1, max_width+1)) + "};",
-               "}}"]
+    header.append("}}")
     (ROOT / "src/xls_share/area_model.h").write_text("\n".join(header) + "\n")
 
 
@@ -46,20 +43,13 @@ def main():
     args = ap.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    inputs = sorted((ROOT / "benchmarks/rtl/MutexShare-Case-Set/case").glob("*/tc.v"))
-    max_width = max(abs(int(a)-int(b))+1 for p in inputs
-                    for a, b in re.findall(r"\[(\d+)\s*:\s*(\d+)\]", p.read_text()))
     modules = {
         "inv": "input a; output y; assign y = ~a;",
         "and2": "input a,b; output y; assign y = a & b;",
         "or2": "input a,b; output y; assign y = a | b;",
         "xor2": "input a,b; output y; assign y = a ^ b;",
         "mux2": "input a,b,s; output y; assign y = s ? b : a;",
-        "fa": "input a,b,c; output [1:0] y; assign y[0]=(a^b)^c; assign y[1]=(a&b)|(c&(a^b));",
     }
-    for width in range(1, max_width + 1):
-        modules[f"add{width}"] = (f"input [{width-1}:0] a,b; output [{width-1}:0] y; "
-                                  "assign y=a+b;")
     rtl = out / "templates.v"
     texts = []
     for name, body in modules.items():
@@ -85,15 +75,14 @@ def main():
         report = json.loads((out / (name + ".json")).read_text())["design"]
         area[name] = report["area"] - report["sequential_area"]
     sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-    report = {"max_width": max_width, "area": area, "elapsed_s": time.monotonic()-begin,
+    report = {"area": area, "elapsed_s": time.monotonic()-begin,
               "physical_cpus": sorted(os.sched_getaffinity(0)),
               "inputs_sha256": {str(p.relative_to(ROOT)): sha(p) for p in [LIB, yosys, abc, Path(__file__).resolve()]},
               "templates_sha256": sha(rtl),
-              "dataset_rtl_sha256": hashlib.sha256("".join(sha(p) for p in inputs).encode()).hexdigest(),
               "yosys_version": subprocess.check_output([str(yosys), "-V"], text=True).strip()}
     (out / "model.json").write_text(json.dumps(report, indent=2) + "\n")
     write_area_header(out / "model.json")
-    print(json.dumps({"max_width": max_width, "templates": len(area),
+    print(json.dumps({"templates": len(area),
                       "elapsed_s": report["elapsed_s"], "primitive_areas": {k: area[k] for k in list(modules)[:6]}}))
 
 if __name__ == "__main__":

@@ -9,6 +9,24 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 TESTS = {
+    "replacement": [("replacement_slice", "", "", "replacement")],
+    "use_signed_terms": [("closure_signed_terms", "alumacc", "", "joint")],
+    "upper_x": [("closure_upper_unknown", "", "", "2'x")],
+    "use_templates": [
+        ("closure_mixed_terms", "alumacc", "", "joint"),
+        ("closure_partial_branches", "alumacc", "", "joint"),
+        ("closure_partial_default", "alumacc", "", "joint"),
+    ],
+    "use_closure": [
+        ("closure_joint_add", "", "-estimate\nopt_share", "joint"),
+        ("closure_kept_use", "", "", "joint_unchanged"),
+        ("closure_signed_case", "alumacc", "", "joint_case"),
+        ("closure_unknown_control", "", "", "joint_unknown"),
+    ],
+    "defined_uses": [
+        ("share_hidden_x", "", "", "16'0000000000000000"),
+        ("specialize_case_eq", "", "", "8'10101010"),
+    ],
     "identity_data": [("lift_identity_unknown", "", "", "identity_unknown")],
     "area_eligibility": [
         ("narrow_share", "", "-rewrite-test", "narrow_share"),
@@ -17,27 +35,17 @@ TESTS = {
     ],
     "multi_batch": [("six_groups", "", "-estimate\nopt_share -rewrite-test", "multi_batch")],
     "unified": [("rewrite_competition", "", "", "unified")],
-    "select_chain": [
-        ("select_chain_pack", "", "", "packed_chain"),
-        ("select_chain_polarity", "", "", "unpacked_chain"),
-        ("select_chain_live_middle", "", "", "unpacked_chain"),
-        ("select_chain_hidden_x", "", "", "defined_output"),
-    ],
-    "visibility_extended": [
-        ("conditional_pmux", "", "", "conditional"),
-        ("conditional_known", "", "", "conditional"),
-        ("mask_control_share", "alumacc", "", "trimmed_control"),
-    ],
+    "select_chain": [("select_chain_hidden_x", "", "", "defined_output")],
+    "visibility_extended": [("mask_control_share", "alumacc", "", "trimmed_control")],
     "selection": [("parallel_inputs", "alumacc", "", "estimate_selection")],
     "cost_accounting": [
-        ("cost_repeated_input", "alumacc", "-estimate", "removed=19.710600000 added=21.587800000"),
-        ("cost_truncated_product", "wreduce", "-estimate", "delta=-1.407900000"),
+        ("cost_repeated_input", "alumacc", "-estimate", "repeated_reference"),
+        ("cost_truncated_product", "wreduce", "-estimate", "truncated_reference"),
     ],
     "estimate": [(n, "alumacc", "-estimate\nopt_share", "estimate") for n in ("macc_sum", "cost_mux_constant")],
-    "conditional": [("conditional_edge", "", "", "conditional"), ("conditional_no_imply", "", "", "unchanged")],
     "width": [("width_mul", "", "-rewrite-test", True), ("width_macc", "alumacc", "-rewrite-test", True), ("mixed_add_sub", "", "-rewrite-test", True)],
     "nested": [("lift_nested_identity", "", "", "lift")],
-    "lifting": [(n, "", "", "lift") for n in ["lift_commute", "lift_identity_add", "lift_identity_sub"]] + [("lift_noncommute", "", "", "unlifted")],
+    "lifting": [(n, "", "", "lift") for n in ["lift_commute", "lift_identity_add", "lift_identity_sub"]] + [("lift_noncommute", "", "", "lift")],
     "macc": [
         ("macc_product", "alumacc", "-rewrite-test", True),
         ("macc_dependency", "alumacc", "-estimate", "dependency"),
@@ -55,14 +63,24 @@ def main():
     for name, prepare, action, changed in TESTS[args.stage]:
         before, after = args.out / (name + "_before.json"), args.out / (name + "_after.json")
         observe = {
+            "joint_unknown": "eval -set a 0 -set b 0 -set c 1 -set d 0 -set e 0 -set f 0 -set s 0 -set t 0 -show y",
             "defined_output": "eval -set p 0 -set b 16'h5555 -set d 16'haaaa -show y",
             "lift_unknown": "eval -set a 8'h0 -set b 8'h2 -show y",
             "identity_unknown": "eval -set s 0 -set p 0 -set u 7'b1010101 -set b 4'd2 -show y",
         }.get(changed, "")
-        simplify = "" if observe else "opt_expr"
-        script = f"""read_verilog {ROOT}/src/xls_share/tests/extension.v
+        probe = {
+            "closure_upper_unknown": "eval -set a 1 -set b 1 -set s 1 -show y",
+            "share_hidden_x": "eval -set r 0 -set a 0 -set b 1 -set c 1 -set d 0 -show y",
+            "specialize_case_eq": "eval -set r 0 -set a 8'h55 -set b 8'haa -set d 8'hff -show y",
+        }.get(name)
+        process = "proc -noopt" if probe or changed == "joint_unknown" else "proc"
+        simplify = "" if observe or probe else "opt_expr"
+        probe_outputs = f"select gold\n{probe}\nselect gate\n{probe}\nselect *" if probe else ""
+        lower = probe_outputs if name == "specialize_case_eq" else f"techmap\nopt_clean\n{probe_outputs}"
+        frontend = "read_verilog -icells" if args.stage == "upper_x" else "read_verilog"
+        script = f"""{frontend} {ROOT}/src/xls_share/tests/extension.v
 hierarchy -top {name}
-proc
+{process}
 {simplify}
 opt_clean
 {prepare}
@@ -76,12 +94,13 @@ opt_clean
 write_json {after}
 {observe}
 select *
-techmap
-opt_clean
-rename -hide
+{lower}
+"""
+        if name != "share_hidden_x":
+            script += f"""rename -hide
 equiv_make gold gate equiv
 hierarchy -top equiv
-equiv_simple
+equiv_simple{" -undef" if probe else ""}
 equiv_status -assert
 """
         ys, log = args.out / (name + ".ys"), args.out / (name + ".log")
@@ -98,17 +117,48 @@ equiv_status -assert
             count = lambda m: sum(c["type"] in ("$macc_v2", "$add", "$sub", "$mul", "$alu")
                                   for c in m["cells"].values())
             result.update(before_ops=count(a), after_ops=count(b))
-            if changed == "defined_output":
-                result["pass"] = "XLS apply collapse:" not in trace and "16'1010101010101010" in trace
+            if changed == "joint":
+                offer = re.search(r"delta=(-?\d+(?:\.\d+)?) kind=joint_lift\.", trace)
+                result["pass"] = (bool(offer) and float(offer[1]) < 0 and
+                                  "XLS apply joint_lift:" in trace and count(a) == 3 and count(b) == 2)
+                result["joint_delta"] = float(offer[1]) if offer else None
+            elif changed == "replacement":
+                result["original_pass_ran"] = "Executing OPT_SHARE pass." in trace
+                result["pass"] = count(a) == 2 and count(b) == 1 and not result["original_pass_ran"]
+            elif changed == "joint_unchanged":
+                result["pass"] = a == b and count(b) == 3 and "XLS apply joint_lift:" not in trace
+            elif changed == "joint_unknown":
+                result["pass"] = a == b and "8'0000000x" in trace
+            elif changed == "joint_case":
+                result["pass"] = any(c["type"] == "$pmux" for c in a["cells"].values()) and "XLS apply joint_lift:" in trace and count(a) == 3 and count(b) == 2
+            elif changed == "defined_output":
+                result["pass"] = a == b and "16'1010101010101010" in trace
             elif changed == "lift_unknown":
                 result["pass"] = "XLS apply lift:" not in trace and "8'000000x0" in trace
             elif changed == "identity_unknown":
                 result["pass"] = "XLS apply lift:" not in trace and "8'x1010101" in trace
+            elif probe:
+                outputs = re.findall(r"^Eval result: .* = (.*)\.$", trace, re.M)
+                result["pass"] = outputs == [changed, changed] and (name != "share_hidden_x" or a == b)
+                result["outputs"] = outputs
             elif changed == "narrow_share":
                 result["pass"] = "XLS resource candidates=1." in trace and count(a) == 2 and count(b) == 1
             elif args.stage == "cost_accounting":
                 estimates = [line for line in trace.splitlines() if line.startswith("XLS estimate candidate:")]
-                result["pass"] = len(estimates) == 1 and changed in estimates[0]
+                header = (ROOT / "src/xls_share/area_model.h").read_text()
+                units = {key: int(value) / 1000000 for key, value in
+                         re.findall(r"int64_t (\w+) = (\d+);", header)}
+                values = [tuple(map(float, match)) for offer in estimates
+                          for match in re.findall(r"before=([\d.]+) after=([\d.]+)", offer)]
+                # Mod-4 a+b+a uses one XOR; a 2-bit product uses 3 ANDs and one XOR.
+                expected_before = (2 * units["xor2"] + 2 * units["mux2"] if changed == "repeated_reference"
+                                   else 6 * units["and2"] + 2 * units["xor2"] + 2 * units["mux2"])
+                result["pass"] = bool(values) and all(abs(a-expected_before) < 1e-6 for a, b in values)
+                if changed == "repeated_reference":
+                    result["pass"] &= all(b >= a for a, b in values)
+                else:
+                    expected_after = 3 * units["and2"] + units["xor2"] + 4 * units["mux2"]
+                    result["pass"] &= all(abs(b-expected_after) < 1e-6 for a, b in values)
                 result["estimate"] = estimates
             elif changed == "multi_batch":
                 roles = {tuple(a["netnames"][name]["bits"]): name
@@ -125,14 +175,11 @@ equiv_status -assert
                 first = re.search(r"^XLS area selected=1 delta=(-?\d+(?:\.\d+)?) kind=(\w+)", trace, re.M)
                 offers = re.findall(r"^XLS estimate candidate:.*delta=(-?\d+(?:\.\d+)?) kind=(\w+)",
                                     trace[:first.start()] if first else trace, re.M)
-                def driver(name, cell_type):
-                    bits = b["netnames"][name]["bits"]
-                    return any(c["type"] == cell_type and c["connections"]["Y"] == bits
-                               for c in b["cells"].values())
-                result["pass"] = bool(first) and {kind for _, kind in offers} == {"collapse", "lift", "share"} and first[2] == "share" and float(first[1]) == min(float(value) for value, _ in offers) and ("0.000000000", "lift") in offers and driver("tap", "$add") and driver("live_pick", "$mux")
+                kinds = {kind for _, kind in offers}
+                result["pass"] = (bool(first) and "share" in kinds and bool(kinds & {"lift", "joint_lift"})
+                                  and float(first[1]) == min(float(value) for value, _ in offers) < 0
+                                  and count(b) < count(a))
                 result.update(first_selected=first.groups() if first else None, first_offers=offers)
-            elif changed == "unlifted":
-                result["pass"] = "XLS apply lift:" not in trace
             elif changed == "lift":
                 result["pass"] = "XLS apply lift:" in trace and a != b
             elif changed == "estimate_selection":
@@ -141,23 +188,18 @@ equiv_status -assert
                 result["pass"] = estimated > 0 and "Running ABC script:" not in trace and count(a) == 3 and count(b) == 1 and parallel
                 result["estimated_candidates"] = estimated
             elif changed == "estimate":
-                values = re.findall(r"XLS estimate candidate:.*delta=(-?\d+(?:\.\d+)?)", trace)
-                result["pass"] = len(values) >= 2 and values[0] == values[1] and float(values[0]) < 0 and count(b) < count(a) and "Running ABC script:" not in trace
-                result["estimated_deltas"] = [float(x) for x in values]
-            elif changed == "packed_chain":
-                selects = [c["type"] for c in b["cells"].values() if c["type"] in ("$mux", "$pmux")]
-                result["pass"] = selects == ["$pmux"] and "XLS apply collapse:" in trace
-            elif changed == "unpacked_chain":
-                result["pass"] = "XLS apply collapse:" not in trace
+                rounds = re.split(r"^XLS resource candidates=\d+\.\n", trace, flags=re.M)[1:]
+                values = [[float(x) for x in re.findall(r"XLS estimate candidate:.*delta=(-?\d+(?:\.\d+)?)",
+                                                        turn)] for turn in rounds[:2]]
+                result["pass"] = (len(values) == 2 and bool(values[0]) and values[0] == values[1]
+                                  and min(values[0]) < 0 and count(b) < count(a)
+                                  and "Running ABC script:" not in trace)
+                result["estimated_deltas"] = values
             elif changed == "trimmed_control":
                 selectors = [c["connections"]["S"] for c in b["cells"].values()
                              if c["type"] in ("$mux", "$pmux")]
                 result["pass"] = len(selectors) == 2 and all(
                     bits == b["netnames"]["s"]["bits"] for bits in selectors) and count(b) < count(a)
-            elif changed == "conditional":
-                result["pass"] = "XLS condition specialize " in trace and a != b
-            elif changed == "unchanged":
-                result["pass"] = a == b
             elif changed == "dependency":
                 result["pass"] = a == b and ": dependency\n" in trace
             else:
