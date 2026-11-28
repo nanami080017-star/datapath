@@ -2,13 +2,54 @@
 
 USING_YOSYS_NAMESPACE
 namespace xls_share {
-Visibility::Visibility(ModWalker &walker) : walker(walker), sat(walker)
+Visibility::Visibility(ModWalker &walker, pool<Cell *> boundaries)
+    : walker(walker), sat(walker), boundaries(std::move(boundaries))
 {
+    for (auto cell : this->boundaries) {
+        auto inputs = walker.cell_inputs.find(cell);
+        if (inputs != walker.cell_inputs.end())
+            walker.signal_outputs.insert(inputs->second.begin(), inputs->second.end());
+    }
     for (auto wire : walker.module->wires())
         if (wire->get_bool_attribute(ID::keep))
             for (auto bit : walker.sigmap(wire))
                 if (bit.wire)
                     walker.signal_outputs.insert(bit);
+}
+
+static void prepare_control(QuickConeSat &sat, SigBit bit)
+{
+    auto &walker = sat.modwalker;
+    if (sat.max_cell_complexity < 4 || !walker.signal_drivers.count(bit)) {
+        sat.prepare();
+        return;
+    }
+
+    // The upstream level table omits $macc_v2, but SatGen can encode it.
+    // Follow only the frontier reached by the normal cone importer.
+    auto frontier = sat.bits_queue;
+    while (!frontier.empty()) {
+        const int previous = GetSize(sat.imported_cells);
+        sat.prepare();
+        const int added = GetSize(sat.imported_cells) - previous;
+        for (int i = 0; i < added; ++i) {
+            auto cell = *sat.imported_cells.element(i);
+            const auto &inputs = walker.cell_inputs.at(cell);
+            frontier.insert(inputs.begin(), inputs.end());
+        }
+
+        pool<ModWalker::PortBit> drivers;
+        walker.get_drivers(drivers, frontier);
+        for (const auto &driver : drivers) {
+            auto cell = driver.cell;
+            if (cell->type != ID($macc_v2) || !sat.imported_cells.insert(cell).second)
+                continue;
+            sat.satgen.importCell(cell);
+            const auto &inputs = walker.cell_inputs[cell];
+            sat.bits_queue.insert(inputs.begin(), inputs.end());
+        }
+        frontier = sat.bits_queue;
+    }
 }
 
 // All demand guards share a 0/1/X proof domain with binary primary inputs.
@@ -32,7 +73,7 @@ std::optional<int> Visibility::defined_bit(SigBit bit)
     }
     int guard = sat.importSigBit(bit);
     int previous = GetSize(sat.imported_cells);
-    sat.prepare();
+    prepare_control(sat, bit);
     int imported = GetSize(sat.imported_cells) - previous;
     // Other constant states are outside SatGen's undef domain.
     for (int i = 0; i < imported; ++i) {
@@ -69,7 +110,7 @@ int Visibility::of_bit(SigBit bit)
 
 int Visibility::on_edge(Cell *cell, IdString port, int offset)
 {
-    if (cell->type.in(ID($mux), ID($pmux)) && port.in(ID::A, ID::B)) {
+    if (cell->type.in(ID($mux), ID($pmux), ID($_MUX_)) && port.in(ID::A, ID::B)) {
         auto y = cell->getPort(ID::Y), select = cell->getPort(ID::S);
         int condition = of_bit(y[offset % GetSize(y)]);
         int selected;
@@ -109,7 +150,10 @@ int Visibility::on_edge(Cell *cell, IdString port, int offset)
         return sat.ez->expression(ezSAT::OpOr, positions);
     }
     std::vector<int> outputs;
-    for (auto out : walker.cell_outputs.at(cell))
+    auto cell_outputs = walker.cell_outputs.find(cell);
+    if (cell_outputs == walker.cell_outputs.end())
+        return ezSAT::CONST_TRUE;
+    for (auto out : cell_outputs->second)
         outputs.push_back(of_bit(out));
     return sat.ez->expression(ezSAT::OpOr, outputs);
 }

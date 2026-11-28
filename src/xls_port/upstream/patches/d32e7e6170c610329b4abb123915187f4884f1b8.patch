@@ -1,0 +1,138 @@
+From d32e7e6170c610329b4abb123915187f4884f1b8 Mon Sep 17 00:00:00 2001
+From: Eric Astor <epastor@google.com>
+Date: Fri, 20 Nov 2026 12:41:48 -0800
+Subject: [PATCH] [bdd] Fix unbounded (0-limit) handling in visibility analysis
+ and tests
+
+`VisibilityAnalysis` and `OperandVisibilityAnalysis` compared `path_count` against 0 without checking whether the limit was enabled, saturating every edge on unbounded `BddQueryEngine(0)` instances. Guard those checks on a positive limit to match `SaturatingBddEvaluator`, and switch `QueryEngineTest` from an unbounded `BddQueryEngine()` to `BddQueryEngine::MakeDefault()`.
+
+PiperOrigin-RevId: 1026679658
+---
+ xls/passes/query_engine_test.cc        |  3 +-
+ xls/passes/visibility_analysis.cc      | 16 ++++++----
+ xls/passes/visibility_analysis_test.cc | 44 ++++++++++++++++++++++++++
+ 3 files changed, 55 insertions(+), 8 deletions(-)
+
+diff --git a/xls/passes/query_engine_test.cc b/xls/passes/query_engine_test.cc
+index 1f5c8f1a40..bd58293550 100644
+--- a/xls/passes/query_engine_test.cc
++++ b/xls/passes/query_engine_test.cc
+@@ -69,8 +69,7 @@ class QueryEngineTest : public IrTestBase,
+       return engine;
+     }
+     if (GetParam() == QueryEngineType::kBdd) {
+-      std::unique_ptr<BddQueryEngine> engine =
+-          std::make_unique<BddQueryEngine>();
++      std::unique_ptr<BddQueryEngine> engine = BddQueryEngine::MakeDefault();
+       XLS_RETURN_IF_ERROR(engine->Populate(f).status());
+       return engine;
+     }
+diff --git a/xls/passes/visibility_analysis.cc b/xls/passes/visibility_analysis.cc
+index 3308e580d7..ab7f29b42e 100644
+--- a/xls/passes/visibility_analysis.cc
++++ b/xls/passes/visibility_analysis.cc
+@@ -314,7 +314,8 @@ BddNodeIndex OperandVisibilityAnalysis::AndAggregateSubsetThatFitsTermLimit(
+     }
+     BddNodeIndex next_result =
+         bdd_query_engine_->bdd().And(result, operands[i]);
+-    if (bdd_query_engine_->bdd().path_count(next_result) > edge_term_limit_) {
++    if (edge_term_limit_ > 0 &&
++        bdd_query_engine_->bdd().path_count(next_result) > edge_term_limit_) {
+       break;
+     }
+     result = next_result;
+@@ -583,8 +584,8 @@ BddNodeIndex OperandVisibilityAnalysis::OperandVisibilityThroughNode(
+     return it->second;
+   }
+   BddNodeIndex node_uses_operand = ConditionOfUse(pair.operand, pair.node);
+-  if (bdd_query_engine_->bdd().path_count(node_uses_operand) >
+-      edge_term_limit_) {
++  if (edge_term_limit_ > 0 && bdd_query_engine_->bdd().path_count(
++                                  node_uses_operand) > edge_term_limit_) {
+     node_uses_operand = bdd_query_engine_->bdd().one();
+   }
+   pair_to_op_vis_[pair] = node_uses_operand;
+@@ -650,7 +651,8 @@ VisibilityAnalysis::SaturatingVisibility VisibilityAnalysis::ComputeAnyUsesNode(
+     user_conditions.push_back(bdd.And(info->visibility, user_uses_node));
+   }
+   BddNodeIndex any_uses_node = OrAggregate(user_conditions, bdd_query_engine_);
+-  if (bdd.path_count(any_uses_node) > bdd_query_engine_->path_limit()) {
++  if (bdd_query_engine_->path_limit() > 0 &&
++      bdd.path_count(any_uses_node) > bdd_query_engine_->path_limit()) {
+     return {.visibility = bdd.one(), .saturated = true};
+   }
+   return {.visibility = any_uses_node, .saturated = false};
+@@ -911,7 +913,8 @@ VisibilityAnalysis::ComputeInfoOnContractedDag(
+         adj_conditions.push_back(user_vis);
+       }
+       BddNodeIndex adj_vis = OrAggregate(adj_conditions, bdd_query_engine_);
+-      if (bdd.path_count(adj_vis) > bdd_query_engine_->path_limit()) {
++      if (bdd_query_engine_->path_limit() > 0 &&
++          bdd.path_count(adj_vis) > bdd_query_engine_->path_limit()) {
+         adj_vis = bdd.one();
+         any_saturated = true;
+       }
+@@ -922,7 +925,8 @@ VisibilityAnalysis::ComputeInfoOnContractedDag(
+     }
+     BddNodeIndex any_uses_node =
+         OrAggregate(user_conditions, bdd_query_engine_);
+-    if (bdd.path_count(any_uses_node) > bdd_query_engine_->path_limit()) {
++    if (bdd_query_engine_->path_limit() > 0 &&
++        bdd.path_count(any_uses_node) > bdd_query_engine_->path_limit()) {
+       any_saturated = true;
+       any_uses_node = bdd.one();
+     }
+diff --git a/xls/passes/visibility_analysis_test.cc b/xls/passes/visibility_analysis_test.cc
+index b318eb6824..4f777e4dc5 100644
+--- a/xls/passes/visibility_analysis_test.cc
++++ b/xls/passes/visibility_analysis_test.cc
+@@ -1500,5 +1500,49 @@ TEST_F(VisibilityAnalysisTest, EdgesForVisibilityExcludeDependencies) {
+                   OperandNode(one_and_other_if_op_0.node(), select.node())));
+ }
+ 
++TEST_F(VisibilityAnalysisTest, UnboundedBddQueryEngineDoesNotFalselySaturate) {
++  auto p = CreatePackage();
++  FunctionBuilder fb(TestName(), p.get());
++  BValue x = fb.Param("x", p->GetBitsType(9));
++  BValue y = fb.Param("y", p->GetBitsType(9));
++  BValue a = fb.Param("a", p->GetBitsType(8));
++  BValue b = fb.Param("b", p->GetBitsType(8));
++  BValue zero = fb.Literal(UBits(0, 8));
++  BValue add1 = fb.Add(a, b);
++  BValue add2 = fb.Add(a, fb.Literal(UBits(1, 8)));
++
++  // Non-interleaved 9-bit carry-out (`x + y >= 512`) and its commuted
++  // complement (`!(y + x >= 512)`) exceed the default bounded BDD limit while
++  // remaining exact in an unbounded engine.
++  BValue carry_xy =
++      fb.BitSlice(fb.Add(fb.ZeroExtend(x, 10), fb.ZeroExtend(y, 10)), 9, 1);
++  BValue no_carry_yx = fb.Not(
++      fb.BitSlice(fb.Add(fb.ZeroExtend(y, 10), fb.ZeroExtend(x, 10)), 9, 1));
++  BValue gated1 = fb.PrioritySelect(carry_xy, {add1}, zero);
++  BValue gated2 = fb.PrioritySelect(no_carry_yx, {add2}, zero);
++  XLS_ASSERT_OK_AND_ASSIGN(Function * f,
++                           fb.BuildWithReturnValue(fb.Tuple({gated1, gated2})));
++
++  XLS_ASSERT_OK_AND_ASSIGN(VisibilityAnalyses bounded_analyses,
++                           CreateVisibilityAnalyses(f));
++  EXPECT_FALSE(bounded_analyses.visibility->IsMutuallyExclusive(add1.node(),
++                                                                add2.node()));
++
++  NodeForwardDependencyAnalysis nda;
++  XLS_ASSERT_OK(nda.Attach(f));
++  LazyPostDominatorAnalysis post_dom;
++  XLS_ASSERT_OK(post_dom.Attach(f));
++  BddQueryEngine unbounded_engine(/*path_limit=*/0);
++  XLS_ASSERT_OK(unbounded_engine.Populate(f));
++  XLS_ASSERT_OK_AND_ASSIGN(auto operand_vis, OperandVisibilityAnalysis::Create(
++                                                 unbounded_engine.path_limit(),
++                                                 &nda, &unbounded_engine));
++  XLS_ASSERT_OK_AND_ASSIGN(
++      auto visibility,
++      VisibilityAnalysis::Create(&operand_vis, &unbounded_engine, &post_dom));
++
++  EXPECT_TRUE(visibility->IsMutuallyExclusive(add1.node(), add2.node()));
++}
++
+ }  // namespace
+ }  // namespace xls

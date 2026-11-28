@@ -1,0 +1,30 @@
+cc_library(
+    name = "yosys_headers",
+    hdrs = glob(["yosys_include/**/*.h", "yosys_include/**/*.hpp", "yosys_include/**/*.inc"]),
+    defines = ["_YOSYS_"],
+    includes = ["yosys_include"],
+)
+
+cc_binary(
+    name = "xls_share.so",
+    srcs = ["pass.cpp", "rtlil_bridge.cpp", "rtlil_bridge.h"],
+    linkshared = True,
+    linkstatic = True,
+    deps = [
+        ":yosys_headers",
+        "//xls/common/file:filesystem",
+        "//xls/estimators:estimator_model_cc_proto",
+        "//xls/estimators/area_model:area_estimators",
+        "//xls/estimators/delay_model:delay_estimators",
+        "//xls/ir",
+        "//xls/ir:bits",
+        "//xls/ir:function_builder",
+        "//xls/ir:value",
+        "//xls/passes:dce_pass",
+        "//xls/passes:optimization_pass",
+        "//xls/passes:resource_sharing_pass",
+        "//xls/passes:select_lifting_pass",
+        "//xls/passes:verifier_checker",
+        "@abseil-cpp//absl/status",
+    ],
+)

@@ -3,8 +3,11 @@
 #include "kernel/macc.h"
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <functional>
+
+namespace native_share { struct Plan; }
 
 namespace xls_share {
 using Group = std::vector<Yosys::IdString>;
@@ -22,11 +25,30 @@ struct Rewrite {
         : kind(kind), has_expression(has_expression) {}
     Yosys::SigSpec copy_to(Yosys::Module *);
     void append(Rewrite &);
-    void apply(Yosys::Design *, Yosys::Module *);
+    void apply(Yosys::Design *, Yosys::Module *, const char *label = "XLS");
 };
 
 using QuotedRewrite = std::pair<Area, std::unique_ptr<Rewrite>>;
 struct AreaModel;
+class AreaQuote {
+    std::unique_ptr<AreaModel> model;
+public:
+    struct Region {
+        Yosys::pool<Yosys::Cell *> dirty, removed;
+        Yosys::pool<Yosys::SigBit> affected;
+    };
+
+    explicit AreaQuote(const Yosys::ModWalker &, const Yosys::pool<Yosys::Cell *> &boundaries = {});
+    ~AreaQuote();
+    Area total() const;
+    Area change(std::span<const Rewrite *const>);
+    Area change(const native_share::Plan &, std::optional<Region> *region = nullptr);
+    Yosys::pool<Yosys::Cell *> live_after(const Rewrite &) const;
+    bool same_binding_outputs(const Rewrite &, const Rewrite &, const Rewrite &);
+};
+
+bool routing_area_increases(const Yosys::ModWalker &, const Yosys::pool<Yosys::Cell *> &,
+                            const native_share::Plan &);
 
 struct Arithmetic {
     Yosys::Macc macc;
@@ -37,7 +59,7 @@ using Operators = Yosys::dict<Yosys::Cell *, Arithmetic>;
 struct RewriteSearch {
     const Yosys::ModWalker &walker;
     std::unique_ptr<Rewrite> best;
-    std::unique_ptr<AreaModel> area_model;
+    AreaQuote area_model;
     bool combine;
     std::vector<QuotedRewrite> joint_pool;
     Area delta = 0;
@@ -57,11 +79,13 @@ private:
     void record_candidate(std::unique_ptr<Rewrite>, Area change);
 };
 
+bool arithmetic_cell(const Yosys::Cell *);
 bool eligible(Yosys::Cell *, Visibility &);
 std::vector<Group> candidates(const Operators &, Visibility &, bool report);
 std::vector<Group> linkage_groups(const std::vector<QuotedRewrite> &, const std::vector<Group> &);
 std::unique_ptr<Rewrite> make_share(Yosys::Module *, const Operators &, Visibility &, const Group &,
                                     std::unique_ptr<Rewrite> *lifted = nullptr);
+Yosys::SigSpec emit_guards(Yosys::Module *, Visibility &, const std::vector<int> &);
 Yosys::SigSpec resource_guards(Yosys::Module *, Visibility &, const std::vector<Yosys::Cell *> &);
 Yosys::Macc operation_macc(Yosys::Cell *, const Yosys::SigMap &);
 Arithmetic binding_terms(Yosys::Cell *, const Yosys::SigMap &);
@@ -73,6 +97,9 @@ struct OperandLane {
     std::vector<Yosys::SigSpec> a, b;
     bool sign, subtract;
 };
+
+Yosys::Macc::term_t select_lane(Yosys::Module *, const OperandLane &, const Yosys::SigSpec &);
+Yosys::SigSpec emit_macc(Yosys::Module *, Yosys::Macc, int width);
 
 struct ArithmeticBinding {
     int width;

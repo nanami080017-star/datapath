@@ -1,9 +1,9 @@
 #include "gate_cost.h"
-#include <string_view>
+#include "../native_share/plan.h"
 
 namespace xls_share {
 
-static double library_area(Area area) { return double(area) / characterized::scale; }
+using GateDelta = std::array<int, 5>;
 
 // One immutable baseline gate DAG per search round. Candidate roots are changed
 // transactionally; reference transitions count each retained gate exactly once.
@@ -21,10 +21,7 @@ struct AreaModel {
     std::uint32_t generation = 0;
     Area total=0;
 
-    struct Region {
-        pool<Cell *> dirty, removed;
-        pool<SigBit> affected;
-    };
+    using Region = AreaQuote::Region;
 
     struct Overlay {
         dict<SigBit, SigBit> aliases;
@@ -44,34 +41,79 @@ struct AreaModel {
                 }
             }
         }
+        template<class Eval>
+        std::optional<int> replacement(SigBit bit, Eval &eval) const {
+            auto found = aliases.find(bit);
+            if (found == aliases.end()) return {};
+            return eval.value(found->second);
+        }
+
+        Cell *driver(SigBit bit) const {
+            auto found = drivers.find(bit);
+            return found == drivers.end() ? nullptr : found->second;
+        }
     };
 
+    struct PlanOverlay {
+        const native_share::Plan &plan;
+        const SigMap &map;
+        dict<SigBit, native_share::PlanBit> aliases;
+        std::vector<std::vector<int>> values;
+
+        PlanOverlay(const native_share::Plan &p, const SigMap &m)
+            : plan(p), map(m), values(p.nodes.size()) {
+            const auto old = map(p.original);
+            for (int i = 0; i < GetSize(old); ++i)
+                if (old[i].wire) aliases[old[i]] = p.replacement[i];
+        }
+
+        template<class Eval>
+        int value(const native_share::PlanBit &bit, Eval &eval) {
+            if (bit.node < 0) return eval.value(map(bit.external));
+            auto &word = values[bit.node];
+            if (word.empty())
+                word = account_node(plan.nodes[bit.node], eval.model.graph,
+                    [&](const auto &input) { return value(input, eval); });
+            return word[bit.offset];
+        }
+
+        template<class Eval>
+        std::optional<int> replacement(SigBit bit, Eval &eval) {
+            auto found = aliases.find(bit);
+            if (found == aliases.end()) return {};
+            return value(found->second, eval);
+        }
+
+        // Planned nodes are resolved in value(); only original wires reach the walker.
+        Cell *driver(SigBit) const { return nullptr; }
+    };
+
+    template<class Patch>
     struct Evaluation {
         AreaModel &model;
         const Region &region;
-        const Overlay patch;
+        Patch patch;
         dict<SigBit, int> values;
         pool<Cell *> emitted;
         ReadBit read;
         BindBit bind;
 
-        Evaluation(AreaModel &model, const Region &region, std::span<const Rewrite *const> edits)
+        template<class Edits>
+        Evaluation(AreaModel &model, const Region &region, const Edits &edits)
             : model(model), region(region), patch(edits, model.walker.sigmap),
               read([this](SigBit bit) { return value(bit); }),
               bind([this](SigBit bit, int id) { values[bit] = id; }) {}
 
         int value(SigBit bit) {
-            auto alias = patch.aliases.find(bit);
-            if (alias != patch.aliases.end()) return value(alias->second);
+            if (auto substitute = patch.replacement(bit, *this)) return *substitute;
             auto cached = values.find(bit);
             if (cached != values.end()) return cached->second;
-            Cell *cell = nullptr;
-            auto fresh = patch.drivers.find(bit);
-            if (fresh != patch.drivers.end()) cell = fresh->second;
-            else {
+            Cell *cell = patch.driver(bit);
+            if (!cell) {
                 auto prior = model.drivers.find(bit);
-                if (prior != model.drivers.end() && region.dirty.count(prior->second) &&
-                    !region.removed.count(prior->second))
+                // A patch can read a cone that had no observed use before.
+                if (prior != model.drivers.end() && !region.removed.count(prior->second) &&
+                    (region.dirty.count(prior->second) || !model.graph.inputs.count(bit)))
                     cell = prior->second;
             }
             if (cell && emitted.insert(cell).second)
@@ -81,10 +123,12 @@ struct AreaModel {
         }
     };
 
-    explicit AreaModel(const ModWalker &w):walker(w) {
+    AreaModel(const ModWalker &w, const pool<Cell *> &boundaries, bool preserve_routed_mux = false)
+        : walker(w) {
+        graph.preserve_routed_mux = preserve_routed_mux;
         const auto &map=walker.sigmap;
         for (auto cell:walker.module->cells())
-            if (modeled(cell)) {
+            if (modeled(cell) && !boundaries.count(cell)) {
                 cells.insert(cell);
                 for (const auto &port:cell->connections())
                     if (output_port(cell,port.first))
@@ -98,10 +142,9 @@ struct AreaModel {
             return graph.input(bit);
         };
         pool<SigBit> observed=walker.signal_outputs;
-        for (auto cell:walker.module->cells())
-            for (const auto &port:cell->connections())
-                if (!cells.count(cell) && cell->input(port.first))
-                    for (auto bit:map(port.second)) observed.insert(bit);
+        for (const auto &[cell, inputs] : walker.cell_inputs)
+            if (!cells.count(cell))
+                observed.insert(inputs.begin(), inputs.end());
         for (auto cell:cells)
             if (cell->get_bool_attribute(ID::keep))
                 for (const auto &port:cell->connections())
@@ -113,8 +156,8 @@ struct AreaModel {
         for (const auto &root:roots) update<1>(root.second,baseline,total);
     }
 
-    template<int step, typename Count>
-    void update(int id, Count &count, Area &area) {
+    template<int step, bool track_gates = false, typename Count>
+    void update(int id, Count &count, Area &area, GateDelta *gates = nullptr) {
         if (id < 2) return;
         auto &refs = count(id);
         if constexpr (step > 0) {
@@ -125,13 +168,15 @@ struct AreaModel {
         const auto &node = graph.nodes[id];
         area += step * node.area;
         if (node.op >= 0) {
-            update<step>(node.a, count, area);
-            update<step>(node.b, count, area);
-            update<step>(node.s, count, area);
+            if constexpr (track_gates) (*gates)[node.op] += step;
+            update<step, track_gates>(node.a, count, area, gates);
+            update<step, track_gates>(node.b, count, area, gates);
+            update<step, track_gates>(node.s, count, area, gates);
         }
     }
 
-    Region region(std::span<const Rewrite *const> edits) const {
+    template<class Edits>
+    Region region(const Edits &edits) const {
         const auto &map = walker.sigmap;
         Region region;
         pool<SigBit> seen;
@@ -204,7 +249,7 @@ struct AreaModel {
         std::array<const Rewrite *, 2> left{&a, &partner}, right{&b, &partner};
         const auto affected = region(left);
         const auto mark = graph.mark();
-        Evaluation lhs(*this, affected, left), rhs(*this, affected, right);
+        Evaluation<Overlay> lhs(*this, affected, left), rhs(*this, affected, right);
         const auto outputs = walker.sigmap(a.original);
         bool same = true;
         for (auto bit : outputs) {
@@ -216,9 +261,10 @@ struct AreaModel {
         return same;
     }
 
-    Area change(std::span<const Rewrite *const> edits, const Region &region) {
+    template<class Patch, bool track_gates = false, class Edits>
+    Area change(const Edits &edits, const Region &region, GateDelta *gates = nullptr) {
         auto mark = graph.mark();
-        Evaluation eval(*this, region, edits);
+        Evaluation<Patch> eval(*this, region, edits);
         std::vector<std::pair<int,int>> changes;
         for (auto bit:region.affected) {
             int before=roots.at(bit),after=eval.value(bit);
@@ -236,126 +282,65 @@ struct AreaModel {
         };
         Area delta = 0;
         // Retain incoming roots first so common gates stay live across both transitions.
-        for (auto [before, after] : changes) update<1>(after, trial, delta);
-        for (auto [before, after] : changes) update<-1>(before, trial, delta);
+        for (auto [before, after] : changes) update<1, track_gates>(after, trial, delta, gates);
+        for (auto [before, after] : changes) update<-1, track_gates>(before, trial, delta, gates);
         graph.restore(mark);
         return delta;
     }
 };
 
-// The closure proposal deliberately treats other arithmetic as boundary inputs.
-// Its separate deletion rewards must not be added to full-root AreaModel::change.
-static std::pair<Area,Area> estimate(Rewrite &rewrite,const ModWalker &walker) {
-    const auto &map=walker.sigmap;
-    BitCost before,after;
-    auto old=map(rewrite.original),replacement=map(rewrite.replacement);
-    for(int i=0;i<GetSize(old);++i) if(old[i].wire) after.aliases[old[i]]=replacement[i];
-    pool<Cell *> region(rewrite.removed.begin(),rewrite.removed.end());
-    std::vector<Cell *> old_cells=rewrite.removed,new_cells;
-    auto pending=old.to_sigbit_vector();
-    while(!pending.empty()) {
-        auto bit=pending.back();pending.pop_back();
-        auto uses=walker.signal_consumers.find(bit);
-        if(uses==walker.signal_consumers.end()) continue;
-        for(auto use:uses->second) {
-            auto cell=use.cell;
-            if(!cell->type.in(ID($mux),ID($pmux),ID($_MUX_)) || !region.insert(cell).second) continue;
-            old_cells.push_back(cell);new_cells.push_back(cell);
-            for(auto out:map(cell->getPort(ID::Y))) pending.push_back(out);
-        }
+AreaQuote::AreaQuote(const ModWalker &walker, const pool<Cell *> &boundaries)
+    : model(std::make_unique<AreaModel>(walker, boundaries)) {}
+AreaQuote::~AreaQuote() = default;
+Area AreaQuote::total() const { return model->total; }
+
+Area AreaQuote::change(std::span<const Rewrite *const> edits)
+{
+    return model->change<AreaModel::Overlay>(edits, model->region(edits));
+}
+
+Area AreaQuote::change(const native_share::Plan &plan, std::optional<Region> *region)
+{
+    if (region) {
+        if (!*region)
+            region->emplace(model->region(std::array{&plan}));
+        return model->change<AreaModel::PlanOverlay>(plan, **region);
     }
-    for(auto cell:rewrite.patch.cells()) new_cells.push_back(cell);
-    pool<SigBit> roots;
-    for(auto cell:old_cells)
-        for(const auto &port:cell->connections())
-            if(output_port(cell,port.first))
-                for(auto bit:map(port.second)) {
-                    if(walker.signal_outputs.count(bit)) roots.insert(bit);
-                    auto uses=walker.signal_consumers.find(bit);
-                    if(uses!=walker.signal_consumers.end())
-                        for(auto use:uses->second) if(!region.count(use.cell)) roots.insert(bit);
-                }
-    return {network_area(old_cells,map,roots,before),network_area(new_cells,map,roots,after)};
-}
-Area local_area_change(Rewrite &rewrite,const ModWalker &walker) {
-    auto [before,after]=estimate(rewrite,walker);return after-before;
-}
-Area local_operator_area(Cell *cell,const ModWalker &walker) {
-    BitCost cost;auto output=walker.sigmap(cell->getPort(ID::Y));
-    return network_area({cell},walker.sigmap,pool<SigBit>(output.begin(),output.end()),cost);
+    return model->change<AreaModel::PlanOverlay>(plan, model->region(std::array{&plan}));
 }
 
-RewriteSearch::RewriteSearch(const ModWalker &w, bool combine)
-    : walker(w), area_model(std::make_unique<AreaModel>(w)), combine(combine) {}
-RewriteSearch::~RewriteSearch() = default;
-Area RewriteSearch::area_change(std::span<const Rewrite *const> edits)
+bool routing_area_increases(const ModWalker &walker, const pool<Cell *> &boundaries,
+                            const native_share::Plan &plan)
 {
-    return area_model->change(edits, area_model->region(edits));
+    AreaModel routed(walker, boundaries, true);
+    GateDelta gates{};
+    routed.change<AreaModel::PlanOverlay, true>(plan, routed.region(std::array{&plan}), &gates);
+
+    // Frozen gate fit from single-binding cases 0001--0350 in
+    // run/native_followthrough_20261127/scoring. BitCost IDs: INV, AND, OR, MUX, XOR.
+    constexpr std::array<std::int64_t, 5> weights{
+        241089700, 1778111866, 2016635747, 4135256921, 6833980233
+    };
+    // Weights and the GSCL45nm area quantum are in 10^-9 library area units.
+    constexpr std::int64_t area_quantum = 469300000;
+    __int128 score = 0;
+    for (std::size_t op = 0; op < gates.size(); ++op)
+        score += __int128(weights[op]) * gates[op];
+    // Round to the nearest area lattice point, directing a half-quantum tie to zero.
+    const bool increases = 2 * score > area_quantum;
+    log("NATIVE_SHARE routing_area_delta=%.9f veto=%d\n",
+        double(score) / 1000000000.0, int(increases));
+    return increases;
 }
 
-pool<Cell *> RewriteSearch::live_after(const Rewrite &rewrite) const
+pool<Cell *> AreaQuote::live_after(const Rewrite &rewrite) const
 {
-    return area_model->live_after(rewrite);
+    return model->live_after(rewrite);
 }
 
-bool RewriteSearch::same_binding_outputs(const Rewrite &a, const Rewrite &b, const Rewrite &partner)
+bool AreaQuote::same_binding_outputs(const Rewrite &a, const Rewrite &b, const Rewrite &partner)
 {
-    return area_model->same_binding_outputs(a, b, partner);
-}
-
-void RewriteSearch::offer(std::unique_ptr<Rewrite> rewrite, std::unique_ptr<Rewrite> sibling)
-{
-    std::array<const Rewrite *, 1> edit{rewrite.get()};
-    const auto region = area_model->region(edit);
-    Area change = area_model->change(edit, region);
-    record_candidate(std::move(rewrite), change);
-    if (sibling) {
-        edit.front() = sibling.get();
-        change = area_model->change(edit, region);
-        record_candidate(std::move(sibling), change);
-    }
-}
-
-void RewriteSearch::record_candidate(std::unique_ptr<Rewrite> rewrite, Area change)
-{
-    log("XLS estimate candidate: index=%d size=%d before=%.9f after=%.9f delta=%.9f kind=%s.\n",
-        count,GetSize(rewrite->removed),library_area(area_model->total),
-        library_area(area_model->total+change),library_area(change),rewrite->kind);
-    if (count == 0 || change < delta) {
-        delta = change;
-        best_index = count;
-        if (!combine)
-            best = std::move(rewrite);
-    }
-    if (combine)
-        joint_pool.emplace_back(change, std::move(rewrite));
-    ++count;
-}
-void RewriteSearch::select(const Operators &ops, Visibility &proof)
-{
-    if (combine && count) {
-        joint_candidates(*this, ops, proof);
-        if (!best)
-            best = std::move(joint_pool[best_index].second);
-    }
-    combine = false;
-}
-
-bool RewriteSearch::apply(Design *design, Module *module, const Operators &ops, Visibility &proof,
-                          bool track_expression)
-{
-    select(ops, proof);
-    if(!best) return false;
-    log("XLS area selected=%d delta=%.9f kind=%s index=%d.\n",
-        delta<0,library_area(delta),best->kind,best_index);
-    if(delta>=0) return false;
-    best->apply(design,module);
-    const std::string_view kind(best->kind);
-    bool added = track_expression ? best->has_expression
-                                  : best->has_expression || kind == "output_network" || kind == "joint_selection" || kind == "selector_atom";
-    if (added)
-        design->scratchpad_set_bool("datapath.share.experimental_commit", true);
-    return true;
+    return model->same_binding_outputs(a, b, partner);
 }
 
 } // namespace xls_share

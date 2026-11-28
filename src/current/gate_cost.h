@@ -6,6 +6,7 @@
 #include <tuple>
 
 USING_YOSYS_NAMESPACE
+namespace native_share { struct Node; struct PlanBit; }
 namespace xls_share {
 
 // Fixed-source structural proxy: maccmap.cc and techmap.v at Yosys 28ba3cb9.
@@ -21,6 +22,7 @@ struct BitCost {
     std::vector<Node> nodes{{},{}};
     std::vector<Key> new_gates;
     std::vector<SigBit> new_inputs;
+    bool preserve_routed_mux = false;
 
     SigBit resolve(SigBit bit) const {
         auto found = aliases.find(bit);
@@ -100,6 +102,17 @@ struct BitCost {
         if (b == 1) return either(a,s);
         return make(3,a,b,s,characterized::mux2);
     }
+    int routed_mux(int a, int b, int s, bool opt_full_bit) {
+        // Simplemap leaves one-constant-data-bit muxes for the final opt -fast.
+        // The preceding opt -full folds A=0 or B=1 when this is already a scalar $mux.
+        if (!preserve_routed_mux || s < 2 || a == b || (a < 2 && b < 2))
+            return mux(a,b,s);
+        if (nodes[s].op == 0)
+            return routed_mux(b,a,nodes[s].a,opt_full_bit);
+        if (opt_full_bit && (a == 0 || b == 1))
+            return mux(a,b,s);
+        return make(3,a,b,s,characterized::mux2);
+    }
     int reduce(std::vector<int> values, bool is_and) {
         pool<int> seen;
         int result = is_and ? 1 : 0;
@@ -141,6 +154,8 @@ using BindBit = std::function<void(SigBit, int)>;
 bool modeled(Cell *);
 bool output_port(Cell *, IdString);
 void account_cell(Cell *, const SigMap &, BitCost &, const ReadBit &, const BindBit &);
+std::vector<int> account_node(const native_share::Node &, BitCost &,
+                              const std::function<int(const native_share::PlanBit &)> &);
 Area network_area(const std::vector<Cell *> &, const SigMap &, const pool<SigBit> &, BitCost &);
 
 } // namespace xls_share

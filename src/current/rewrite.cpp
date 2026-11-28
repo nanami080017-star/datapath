@@ -31,10 +31,10 @@ void Rewrite::append(Rewrite &other)
     removed.insert(removed.end(), other.removed.begin(), other.removed.end());
 }
 
-void Rewrite::apply(Design *design, Module *module)
+void Rewrite::apply(Design *design, Module *module, const char *label)
 {
     auto output = copy_to(module);
-    log("XLS apply %s:", kind);
+    log("%s apply %s:", label, kind);
     for (auto cell : removed) {
         log(" %s", log_id(cell));
         module->remove(cell);

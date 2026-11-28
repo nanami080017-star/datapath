@@ -1,62 +1,81 @@
-#include "resource_sharing.h"
-#include <chrono>
+#include "rtlil_bridge.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <utility>
+
+#include "kernel/yosys.h"
+#include "xls/common/file/filesystem.h"
+#include "xls/estimators/area_model/area_estimators.h"
+#include "xls/estimators/delay_model/delay_estimators.h"
+#include "xls/estimators/estimator_model.pb.h"
+#include "xls/passes/optimization_pass.h"
 
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
-struct XlsSharePass : public Pass {
-    XlsSharePass() : Pass("opt_share", "datapath_logic arithmetic sharing") {}
+
+template <class T>
+T GetOrReport(absl::StatusOr<T> result) {
+    if (!result.ok())
+        log_cmd_error("XLS: %s\n", result.status().ToString().c_str());
+    return std::move(*result);
+}
+
+void CheckXls(absl::Status status) {
+    if (!status.ok())
+        log_cmd_error("XLS: %s\n", status.ToString().c_str());
+}
+
+xls::OptimizationPassOptions SharingOptions() {
+    std::string model = "asap7";
+    if (const char* model_dir = std::getenv("DATAPATH_XLS_MODELS")) {
+        using xls::estimator_model::CompiledEstimatorModel;
+        const std::filesystem::path models(model_dir);
+        auto delay = GetOrReport(xls::ParseTextProtoFile<CompiledEstimatorModel>(
+            models / "delay.compiled.textproto"));
+        auto area = GetOrReport(xls::ParseTextProtoFile<CompiledEstimatorModel>(
+            models / "area.compiled.textproto"));
+        model = "gscl45nm";
+        CheckXls(xls::GetDelayEstimatorManagerSingleton().RegisterDelayEstimator(
+            GetOrReport(xls::ProtoDelayEstimator::Create(model, delay)),
+            xls::DelayEstimatorPrecedence::kMedium));
+        CheckXls(xls::GetAreaEstimatorManagerSingleton().AddAreaEstimator(
+            GetOrReport(xls::ProtoAreaEstimator::Create(model, area))));
+    }
+
+    static const xls::delay_adapters::FilterNonSynth delay(
+        *GetOrReport(xls::GetDelayEstimator(model)));
+    static const xls::area_adapters::FilterNonSynth area(
+        *GetOrReport(xls::GetAreaEstimator(model)));
+    xls::OptimizationPassOptions options;
+    options.enable_resource_sharing = true;
+    options.delay_estimator = &delay;
+    options.area_estimator = &area;
+    return options;
+}
+
+struct XlsUpstreamSharePass : Pass {
+    XlsUpstreamSharePass() : Pass("opt_share", "Google XLS upstream resource sharing") {}
     bool replace_existing_pass() const override { return true; }
 
     void help() override {
-        log("\n    opt_share [-estimate|-rewrite-test] [selection]\n\n");
-        log("Share arithmetic using proven use conditions and local area estimates.\n");
-        log("-estimate reports candidates; -rewrite-test applies the largest legal sharing group.\n");
+        log("\n    opt_share [selection]\n");
+        log("Run the upstream XLS sharing passes on whole modules in this process.\n");
     }
 
-    static bool rewrite_once(Design *design, Module *module, bool estimate, bool force)
-    {
-        ModWalker walker(design, module);
-        xls_share::Visibility proof(walker);
-        xls_share::Operators ops;
-        for (auto cell : module->selected_cells())
-            if (xls_share::eligible(cell, proof))
-                ops.emplace(cell, xls_share::binding_terms(cell, walker.sigmap));
-        auto groups = xls_share::candidates(ops, proof, estimate || force);
-        log("XLS resource candidates=%d.\n", GetSize(groups));
-        if (force) {
-            auto largest = std::max_element(groups.begin(), groups.end(),
-                [](const auto &a, const auto &b) { return a.size() < b.size(); });
-            if (largest == groups.end())
-                return false;
-            xls_share::make_share(module, ops, proof, *largest)->apply(design, module);
-            return true;
-        }
-
-        xls_share::RewriteSearch search(walker);
-        xls_share::lift_candidates(module, ops, proof, search);
-        for (const auto &group : groups) {
-            if (estimate) {
-                log("XLS estimate group %d:", search.count);
-                for (auto name : group) log(" %s", log_id(name));
-                log("\n");
+    void execute(std::vector<std::string> args, RTLIL::Design* design) override {
+        extra_args(args, 1, design);
+        static const auto options = SharingOptions();
+        for (auto* module : design->selected_unboxed_whole_modules()) {
+            if (module->cells().size() == 0 || module->has_processes() || module->has_memories())
+                continue;
+            if (datapath_xls::OptimizeModule(module, options)) {
+                log("Google XLS upstream rewrote %s.\n", log_id(module));
+                design->scratchpad_set_bool("opt.did_something", true);
             }
-            search.offer(xls_share::make_share(module, ops, proof, group));
         }
-        return !estimate && search.apply(design, module);
     }
+} XlsUpstreamSharePass;
 
-    void execute(std::vector<std::string> args, Design *design) override {
-        auto started = std::chrono::steady_clock::now();
-        bool estimate = args.size() > 1 && args[1] == "-estimate";
-        bool force = args.size() > 1 && args[1] == "-rewrite-test";
-        extra_args(args, estimate || force ? 2 : 1, design);
-        for (auto module : design->selected_modules())
-            while (rewrite_once(design, module, estimate, force)) {
-                Pass::call_on_module(design, module, "opt_clean");
-                if (force) break;
-            }
-        log("XLS runtime_s=%.9f\n", std::chrono::duration<double>(
-            std::chrono::steady_clock::now()-started).count());
-    }
-} XlsSharePass;
 PRIVATE_NAMESPACE_END

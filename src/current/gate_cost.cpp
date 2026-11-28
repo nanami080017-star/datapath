@@ -1,4 +1,6 @@
 #include "gate_cost.h"
+#include "../native_share/plan.h"
+#include <map>
 
 namespace xls_share {
 
@@ -7,48 +9,91 @@ static void extend(std::vector<int> &bits, int width, bool sign) {
     bits.resize(width,fill);
 }
 
-// Same row compression and low-bit packing rules as upstream maccmap.cc.
-// The arithmetic is in Z/(2^width); the highest carry is not an observed root.
-static std::vector<int> arithmetic_bits(Cell *cell, const SigMap &map, BitCost &cost, const ReadBit &read) {
-    int width = GetSize(cell->getPort(ID::Y));
-    // Column order follows normalized term insertion and erasure.
-    std::vector<pool<int>> columns(width);
-    auto add_bit = [&](int bit,int position) {
-        while (position < width && bit != 0) {
-            if (columns[position].insert(bit).second) break;
-            columns[position++].erase(bit);
+// Column keys track physical bits; the paired integer tracks their Boolean functions.
+// maccmap generates wires after the selected plan, so those NEW_IDs sort first.
+// The plan creates its Y wires in reverse node order, fixing their SigBit order.
+struct BitKey {
+    enum Kind { Constant, Generated, Planned, Signal } kind;
+    int index, offset;
+    const Wire *source = nullptr;
+    auto operator<=>(const BitKey &) const = default;
+};
+using Entry = std::pair<BitKey, int>;
+
+static Entry physical_bit(SigBit bit, int value) {
+    if (bit.wire)
+        return {{BitKey::Signal, bit.wire->name.index_, bit.offset, bit.wire}, value};
+    return {{BitKey::Constant, int(bit.data), 0}, value};
+}
+
+// Both RTLIL and candidate terms feed the same maccmap column compressor.
+template<class VisitTerms, class Input>
+static std::vector<int> arithmetic_bits(int width, BitCost &cost, VisitTerms visit, Input input) {
+    const Entry zero = physical_bit(State::S0, 0);
+    const Entry one = physical_bit(State::S1, 1);
+    std::vector<std::map<BitKey, int>> columns(width);
+    int generated = 0;
+    auto add_bit = [&](const Entry &bit, int position) {
+        if (bit.first.kind == BitKey::Constant && bit.first.index == State::S0) return;
+        for (; position < width; ++position) {
+            auto &column = columns[position];
+            auto [it, added] = column.insert(bit);
+            if (added) break;
+            column.erase(it);
         }
     };
-    auto add_row = [&](std::vector<int> row,bool sign,bool subtract) {
-        extend(row,width,sign);
-        if (subtract) add_bit(1,0);
-        for (int i=0;i<width;++i) add_bit(subtract ? cost.inv(row[i]) : row[i],i);
-    };
-    auto macc=operation_macc(cell,map);
-    for (auto &term : macc.terms)
-        if (GetSize(term.in_a)<GetSize(term.in_b))
-            std::swap(term.in_a,term.in_b);
-    for (const auto &term : macc.terms) {
-        std::vector<int> a,b;
-        for (auto bit : term.in_a) a.push_back(read(bit));
-        for (auto bit : term.in_b) b.push_back(read(bit));
-        if (b.empty()) { add_row(a,term.is_signed,term.do_subtract); continue; }
-        extend(a,width,term.is_signed);
-        if (GetSize(b)>width) b.resize(width);
-        for (int i=0;i<GetSize(b);++i) {
-            bool negative = term.is_signed && i+1==GetSize(b);
-            std::vector<int> row(width,0);
-            for (int j=i;j<width;++j)
-                row[j]=cost.both(negative ? cost.inv(a[j]) : a[j],b[i]);
-            add_row(row,false,term.do_subtract);
-            if (negative) {
-                std::vector<int> correction(width,0); correction[i]=b[i];
-                add_row(correction,false,term.do_subtract);
-            }
-            for (int j=width-1;j>0;--j) a[j]=a[j-1];
-            if (width) a[0]=0;
+    auto add_row = [&](auto bit_at, bool subtract) {
+        int complement = 0;
+        if (subtract) {
+            complement = --generated;
+            add_bit(one, 0);
         }
-    }
+        for (int j = 0; j < width; ++j) {
+            auto bit = bit_at(j);
+            if (subtract)
+                bit = {{BitKey::Generated, complement, j}, cost.inv(bit.second)};
+            add_bit(bit, j);
+        }
+    };
+    auto add_term = [&](const auto &a, const auto &b, bool sign, bool subtract) {
+        auto left = [&](int j) -> Entry {
+            if (j < GetSize(a)) return input(a[j]);
+            if (!sign) return zero;
+            if (!a.empty()) return input(a[GetSize(a)-1]);
+            return physical_bit(State::Sx, cost.input(State::Sx));
+        };
+        if (b.empty()) {
+            add_row(left, subtract);
+            return;
+        }
+        int b_width = std::min(width, GetSize(b));
+        for (int i = 0; i < b_width; ++i) {
+            const bool negative = sign && i + 1 == b_width;
+            const int product_row = --generated;
+            const auto factor = input(b[i]);
+            add_row([&](int j) -> Entry {
+                int value = 0;
+                if (j >= i) {
+                    int bit = left(j-i).second;
+                    value = cost.both(negative ? cost.inv(bit) : bit, factor.second);
+                }
+                return {{BitKey::Generated, product_row, j}, value};
+            }, subtract);
+            if (negative)
+                add_row([&](int j) { return j == i ? factor : zero; }, subtract);
+        }
+    };
+    visit([&](const auto &a, const auto &b, bool sign, bool subtract) {
+        if (GetSize(a) < GetSize(b)) add_term(b, a, sign, subtract);
+        else add_term(a, b, sign, subtract);
+    });
+    auto take_first = [&](int i) {
+        auto &column = columns[i];
+        auto it = column.begin();
+        int value = it->second;
+        column.erase(it);
+        return value;
+    };
     std::vector<std::vector<int>> rows;
     std::vector<int> slots;
     for (;;) {
@@ -56,7 +101,7 @@ static std::vector<int> arithmetic_bits(Cell *cell, const SigMap &map, BitCost &
         bool nonzero=false;
         for (int i=0;i<width;++i)
             if (!columns[i].empty()) {
-                row[i]=*columns[i].begin(); columns[i].erase(columns[i].begin()); nonzero=true;
+                row[i]=take_first(i); nonzero=true;
             }
         if (!nonzero) break;
         rows.push_back(std::move(row));
@@ -71,7 +116,7 @@ static std::vector<int> arithmetic_bits(Cell *cell, const SigMap &map, BitCost &
             if (required>free) break;
             for (int i=0;i<=position;++i)
                 if (GetSize(columns[i])==depth) {
-                    int bit=*columns[i].begin(); columns[i].erase(columns[i].begin());
+                    int bit=take_first(i);
                     for (int j=0;j<(1<<i);++j) slots.push_back(bit);
                 }
         }
@@ -101,7 +146,7 @@ static std::vector<int> arithmetic_bits(Cell *cell, const SigMap &map, BitCost &
 }
 
 bool modeled(Cell *cell) {
-    return cell->type.in(ID($add),ID($sub),ID($mul),ID($macc_v2),ID($alu),
+    return cell->type.in(ID($add),ID($sub),ID($mul),ID($macc),ID($macc_v2),ID($alu),
         ID($mux),ID($pmux),ID($_MUX_),ID($not),ID($reduce_and),ID($reduce_or),
         ID($and),ID($or),ID($xor),ID($xnor),ID($logic_not),ID($logic_and),
         ID($logic_or),ID($reduce_bool),ID($reduce_xor),ID($reduce_xnor),ID($eq),ID($ne));
@@ -109,43 +154,34 @@ bool modeled(Cell *cell) {
 bool output_port(Cell *cell,IdString port) {
     return port==ID::Y || (cell->type==ID($alu) && port.in(ID::X,ID::CO));
 }
-void account_cell(Cell *cell,const SigMap &map,BitCost &cost,const ReadBit &read,const BindBit &bind) {
-    auto port=[&](IdString name) {
-        std::vector<int> value;
-        for (auto bit : map(cell->getPort(name))) value.push_back(read(bit));
-        return value;
-    };
-    auto output=[&](IdString name,const std::vector<int> &value) {
-        auto bits=map(cell->getPort(name));
-        for (int i=0;i<GetSize(bits);++i) if (bits[i].wire) bind(bits[i],value[i]);
-    };
-    if (cell->type.in(ID($mul),ID($macc_v2))) {
-        output(ID::Y,arithmetic_bits(cell,map,cost,read)); return;
-    }
+template<class Port, class Output, class SignedPort>
+static void account_logic(IdString type, int width, BitCost &cost, Port port, Output output, SignedPort signed_port) {
     auto a=port(ID::A);
-    int width=GetSize(cell->getPort(ID::Y));
-    if (cell->type.in(ID($add),ID($sub))) {
+    if (type.in(ID($add),ID($sub))) {
         auto b=port(ID::B);
-        bool sign=cell->getParam(ID::A_SIGNED).as_bool()&&cell->getParam(ID::B_SIGNED).as_bool();
+        bool sign=signed_port(ID::A_SIGNED) && signed_port(ID::B_SIGNED);
         extend(a,width,sign);extend(b,width,sign);
-        bool subtract=cell->type==ID($sub);
+        bool subtract=type==ID($sub);
         if(subtract) for(int &bit:b) bit=cost.inv(bit);
         output(ID::Y,cost.adder(a,b,subtract?1:0).y);return;
     }
-    if (cell->type==ID($alu)) {
+    if (type==ID($alu)) {
         auto b=port(ID::B);
-        extend(a,width,cell->getParam(ID::A_SIGNED).as_bool());
-        extend(b,width,cell->getParam(ID::B_SIGNED).as_bool());
+        bool sign=signed_port(ID::A_SIGNED) && signed_port(ID::B_SIGNED);
+        extend(a,width,sign);extend(b,width,sign);
         int bi=port(ID::BI)[0],ci=port(ID::CI)[0];
         for (int &bit : b) bit=cost.mux(bit,cost.inv(bit),bi);
         auto sum=cost.adder(a,b,ci);
         output(ID::Y,sum.y); output(ID::X,sum.p); output(ID::CO,sum.co); return;
     }
-    if (cell->type.in(ID($mux),ID($pmux),ID($_MUX_))) {
+    if (type.in(ID($mux),ID($pmux),ID($_MUX_))) {
         auto b=port(ID::B),s=port(ID::S);
         std::vector<int> result(width);
         for (int i=0;i<width;++i) {
-            if (cell->type!=ID($pmux)) { result[i]=cost.mux(a[i],b[i],s[0]); continue; }
+            if (type!=ID($pmux)) {
+                result[i]=cost.routed_mux(a[i],b[i],s[0],type == ID($mux) && width == 1);
+                continue;
+            }
             dict<int,std::vector<int>> groups;
             std::vector<int> enabled;
             for (int j=0;j<GetSize(s);++j) {
@@ -168,38 +204,89 @@ void account_cell(Cell *cell,const SigMap &map,BitCost &cost,const ReadBit &read
         output(ID::Y,result); return;
     }
     std::vector<int> y(width,0);
-    if (cell->type==ID($not)) {
-        extend(a,width,cell->getParam(ID::A_SIGNED).as_bool());
+    if (type==ID($not)) {
+        extend(a,width,signed_port(ID::A_SIGNED));
         for (int i=0;i<width;++i) y[i]=cost.inv(a[i]);
-    } else if (cell->type.in(ID($reduce_and),ID($reduce_or),ID($reduce_bool),ID($logic_not))) {
-        y[0]=cost.reduce(a,cell->type==ID($reduce_and));
-        if (cell->type==ID($logic_not)) y[0]=cost.inv(y[0]);
-    } else if (cell->type.in(ID($reduce_xor),ID($reduce_xnor))) {
+    } else if (type.in(ID($reduce_and),ID($reduce_or),ID($reduce_bool),ID($logic_not))) {
+        y[0]=cost.reduce(a,type==ID($reduce_and));
+        if (type==ID($logic_not)) y[0]=cost.inv(y[0]);
+    } else if (type.in(ID($reduce_xor),ID($reduce_xnor))) {
         for (int bit:a) y[0]=cost.exclusive(y[0],bit);
-        if (cell->type==ID($reduce_xnor)) y[0]=cost.inv(y[0]);
+        if (type==ID($reduce_xnor)) y[0]=cost.inv(y[0]);
     } else {
         auto b=port(ID::B);
-        if (cell->type.in(ID($logic_and),ID($logic_or))) {
+        if (type.in(ID($logic_and),ID($logic_or))) {
             int aa=cost.reduce(a,false),bb=cost.reduce(b,false);
-            y[0]=cell->type==ID($logic_and)?cost.both(aa,bb):cost.either(aa,bb);
+            y[0]=type==ID($logic_and)?cost.both(aa,bb):cost.either(aa,bb);
         } else {
-            int n=cell->type.in(ID($eq),ID($ne))?std::max(GetSize(a),GetSize(b)):width;
-            bool sign=cell->getParam(ID::A_SIGNED).as_bool()&&cell->getParam(ID::B_SIGNED).as_bool();
+            int n=type.in(ID($eq),ID($ne))?std::max(GetSize(a),GetSize(b)):width;
+            bool sign=signed_port(ID::A_SIGNED) && signed_port(ID::B_SIGNED);
             extend(a,n,sign); extend(b,n,sign);
             std::vector<int> compare;
             for (int i=0;i<n;++i) {
-                int bit=cell->type==ID($and)?cost.both(a[i],b[i]):
-                    cell->type==ID($or)?cost.either(a[i],b[i]):cost.exclusive(a[i],b[i]);
-                if (cell->type.in(ID($eq),ID($ne))) compare.push_back(bit);
-                else y[i]=cell->type==ID($xnor)?cost.inv(bit):bit;
+                int bit=type==ID($and)?cost.both(a[i],b[i]):
+                    type==ID($or)?cost.either(a[i],b[i]):cost.exclusive(a[i],b[i]);
+                if (type.in(ID($eq),ID($ne))) compare.push_back(bit);
+                else y[i]=type==ID($xnor)?cost.inv(bit):bit;
             }
-            if (cell->type.in(ID($eq),ID($ne))) {
+            if (type.in(ID($eq),ID($ne))) {
                 y[0]=cost.reduce(compare,false);
-                if (cell->type==ID($eq)) y[0]=cost.inv(y[0]);
+                if (type==ID($eq)) y[0]=cost.inv(y[0]);
             }
         }
     }
     output(ID::Y,y);
+}
+
+void account_cell(Cell *cell,const SigMap &map,BitCost &cost,const ReadBit &read,const BindBit &bind) {
+    auto port=[&](IdString name) {
+        std::vector<int> value;
+        for (auto bit : map(cell->getPort(name))) value.push_back(read(bit));
+        return value;
+    };
+    auto output=[&](IdString name,const std::vector<int> &value) {
+        auto bits=map(cell->getPort(name));
+        for (int i=0;i<GetSize(bits);++i) if (bits[i].wire) bind(bits[i],value[i]);
+    };
+    const int width = GetSize(cell->getPort(ID::Y));
+    if (cell->type.in(ID($mul), ID($macc), ID($macc_v2))) {
+        const auto macc = cell->type == ID($mul) ? operation_macc(cell, map) : Macc(cell);
+        auto visit = [&](auto add) {
+            for (const auto &t : macc.terms) add(t.in_a, t.in_b, t.is_signed, t.do_subtract);
+        };
+        auto input = [&](SigBit bit) { return physical_bit(bit, read(map(bit))); };
+        output(ID::Y, arithmetic_bits(width, cost, visit, input));
+    } else {
+        account_logic(cell->type, width, cost, port, output,
+                      [&](IdString key) { return cell->getParam(key).as_bool(); });
+    }
+}
+
+std::vector<int> account_node(const native_share::Node &node, BitCost &cost,
+                              const std::function<int(const native_share::PlanBit &)> &read) {
+    if (node.type == ID($macc_v2)) {
+        auto visit = [&](auto add) {
+            for (const auto &t : node.terms) add(t.a, t.b, t.sign, t.subtract);
+        };
+        auto input = [&](const native_share::PlanBit &bit) -> Entry {
+            int value = read(bit);
+            if (bit.node < 0) return physical_bit(bit.external, value);
+            return {{BitKey::Planned, bit.node, bit.offset}, value};
+        };
+        return arithmetic_bits(node.width, cost, visit, input);
+    }
+    auto port = [&](IdString name) {
+        const auto &bits = name == ID::A ? node.a : name == ID::B ? node.b : node.s;
+        std::vector<int> values;
+        values.reserve(bits.size());
+        for (const auto &bit : bits) values.push_back(read(bit));
+        return values;
+    };
+    std::vector<int> y;
+    account_logic(node.type, node.width, cost, port,
+                  [&](IdString name, const std::vector<int> &v) { if (name == ID::Y) y = v; },
+                  [&](IdString) { return node.sign; });
+    return y;
 }
 
 Area network_area(const std::vector<Cell *> &cells,const SigMap &map,const pool<SigBit> &outputs,BitCost &cost) {

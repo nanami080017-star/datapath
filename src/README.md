@@ -1,13 +1,20 @@
 # 共享优化插件源码
 
-两套插件都替换 Yosys 的 opt_share。XLS 移植版对应 11 月 17 日的全量对照，当前版对应 11 月 19 日 15:32 的全量实验。
+| 版本 | 源码 | Yosys 入口 |
+|---|---|---|
+| 独立字级共享优化 | [实现](native_share/) | [native_share/pass.cpp](native_share/pass.cpp) |
+| Google XLS 共享优化 | [上游源码与接入导览](xls_port/README.md) | [xls_port/pass.cpp](xls_port/pass.cpp) |
+| 历史多输出共享插件 | [current](current/) | [current/pass.cpp](current/pass.cpp) |
+| 旧 XLS 移植版 | Git 提交 `8e9c6a8` 中的 `src/xls_port/` | 同一提交中的 `src/xls_port/pass.cpp` |
 
-| 版本 | 源码 | 入口 | 写回方式 |
-|---|---|---|---|
-| XLS 移植版 | [xls_port](xls_port/) | [pass.cpp](xls_port/pass.cpp) | 每轮提交一个最优候选，在新网表上继续搜索 |
-| 当前版 | [current](current/) | [pass.cpp](current/pass.cpp) | 在初始网表上评估单项和联合方案，每个模块最多提交一次 |
+## 独立字级共享优化
 
-## 共同流程
+1. [pass.cpp](native_share/pass.cpp) 从粗粒度 RTLIL 网表建立驱动、扇出及可观察边界。字级有回接的部分保留原接线，其它部分可以单独处理。
+2. [binding.cpp](native_share/binding.cpp) 汇总各算术结果的使用条件。两两互斥且接线无环的运算可以绑定到一台算术单元。各条加数、乘积的符号、位宽、交换方向及输入 MUX 均体现在候选接线里。
+3. [lifting.cpp](native_share/lifting.cpp) 从原 MUX 的各数据分支追踪算术源，构造把选择移到操作数侧的接法。若多个输出 MUX 共用生产者，既给单个输出报价，也给同时改这些输出的方案报价。
+4. [area.cpp](current/area.cpp) 按测试库标定的位级面积，对完整候选及原接法比较。仍有其它用途的原运算继续计价；不同输出共用的逻辑只计一次。一次 `opt_share` 最多提交一个严格降低估计面积的方案。Yosys 的 `opt -full` 再次调入时，按当时的网表重建各使用条件。
+
+## 历史多输出共享插件
 
 | 文件 | 作用 |
 |---|---|
@@ -20,7 +27,7 @@
 | area.cpp | 按可观察输出估算改写引起的面积变化，保存最低报价 |
 | rewrite.cpp | 将选中的改写复制到正式 RTLIL 模块并重连原输出 |
 
-## 当前版的新增职责
+## 多输出候选与联合选择
 
 | 文件 | 作用 |
 |---|---|
@@ -31,6 +38,4 @@
 | joint_candidates.cpp | 生成联合候选与共享组剩余成员的组合 |
 | joint_selection.cpp | 对组合整体估价、尝试删减并选出写回方案 |
 
-讲解可以从两个 pass.cpp 对照入口开始，接着选一条共同路径讲 visibility → resource_sharing → macc_sharing → area → rewrite，再用当前版的联合选择说明两者差别。
-
-两套都是 C++，源文件使用 .cpp 后缀。各自的 Makefile 列出编译单元，共用 [plugin.mk](plugin.mk) 的构建规则，产物分别位于 build/xls_port/ 与 build/current/。构建命令与结果入口见[仓库说明](../README.md)。
+独立实现构建到 `build/native_share/`。两套历史插件的构建目录分别为 `build/xls_port/` 和 `build/current/`。构建和测评命令见[仓库说明](../README.md)。

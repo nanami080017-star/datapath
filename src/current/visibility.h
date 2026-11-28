@@ -6,6 +6,7 @@ namespace xls_share {
 struct Visibility {
     Yosys::ModWalker &walker;
     Yosys::QuickConeSat sat;
+    Yosys::pool<Yosys::Cell *> boundaries;
     Yosys::dict<Yosys::SigBit, int> uses;
     Yosys::dict<Yosys::Cell *, int> cell_demand;
     Yosys::dict<int, Yosys::SigBit> controls;
@@ -14,7 +15,7 @@ struct Visibility {
     Yosys::dict<Yosys::SigBit, std::optional<int>> defined_bits;
     bool undef_domain_valid = true;
 
-    explicit Visibility(Yosys::ModWalker &walker);
+    explicit Visibility(Yosys::ModWalker &walker, Yosys::pool<Yosys::Cell *> boundaries = {});
     std::optional<int> defined_bit(Yosys::SigBit bit);
     int of_bit(Yosys::SigBit bit);
     int on_edge(Yosys::Cell *cell, Yosys::IdString port, int offset);
