@@ -1,9 +1,13 @@
 #include "gate_cost.h"
+#include "liberty_cover.h"
 #include "../native_share/plan.h"
 
 namespace xls_share {
 
-using GateDelta = std::array<int, 5>;
+struct GateDelta {
+    std::array<int, 5> operations{};
+    int single_constant_mux = 0;
+};
 
 // One immutable baseline gate DAG per search round. Candidate roots are changed
 // transactionally; reference transitions count each retained gate exactly once.
@@ -168,7 +172,11 @@ struct AreaModel {
         const auto &node = graph.nodes[id];
         area += step * node.area;
         if (node.op >= 0) {
-            if constexpr (track_gates) (*gates)[node.op] += step;
+            if constexpr (track_gates) {
+                gates->operations[node.op] += step;
+                if (node.op == 3 && (node.a < 2) != (node.b < 2))
+                    gates->single_constant_mux += step;
+            }
             update<step, track_gates>(node.a, count, area, gates);
             update<step, track_gates>(node.b, count, area, gates);
             update<step, track_gates>(node.s, count, area, gates);
@@ -261,6 +269,54 @@ struct AreaModel {
         return same;
     }
 
+    Area liberty_area(const std::vector<int> &outputs, const liberty_cover::Library &library) const {
+        using liberty_cover::Gate;
+        constexpr std::array gates{Gate::Not, Gate::And, Gate::Or, Gate::Mux, Gate::Xor};
+        liberty_cover::Graph cover;
+        std::vector<int> lowered(graph.nodes.size(), -1);
+        lowered[0] = 0;
+        lowered[1] = 1;
+        auto value = [&](auto &self, int id) -> int {
+            auto &mapped = lowered[id];
+            if (mapped >= 0) return mapped;
+            const auto &node = graph.nodes[id];
+            if (node.op < 0)
+                return mapped = cover.input();
+            if (gates[node.op] == Gate::Mux) {
+                int select = self(self, node.s);
+                int when_set = self(self, node.b);
+                int when_clear = self(self, node.a);
+                return mapped = cover.gate(Gate::Mux, when_clear, when_set, select);
+            }
+            int a = self(self, node.a);
+            int b = self(self, node.b);
+            return mapped = cover.gate(gates[node.op], a, b);
+        };
+        std::vector<int> covered_roots;
+        covered_roots.reserve(outputs.size());
+        for (int id : outputs) covered_roots.push_back(value(value, id));
+        return cover.measure(covered_roots, library);
+    }
+
+    std::pair<Area, Area> liberty_areas(const native_share::Plan &plan, const Region &region,
+                                       const liberty_cover::Library &library,
+                                       std::optional<Area> &baseline) {
+        std::vector<int> outputs;
+        outputs.reserve(roots.size());
+        if (!baseline) {
+            for (const auto &[bit, id] : roots) outputs.push_back(id);
+            baseline = liberty_area(outputs, library);
+            outputs.clear();
+        }
+        const auto mark = graph.mark();
+        Evaluation<PlanOverlay> eval(*this, region, plan);
+        for (const auto &[bit, id] : roots)
+            outputs.push_back(region.affected.count(bit) ? eval.value(bit) : id);
+        const Area area = liberty_area(outputs, library);
+        graph.restore(mark);
+        return {*baseline, area};
+    }
+
     template<class Patch, bool track_gates = false, class Edits>
     Area change(const Edits &edits, const Region &region, GateDelta *gates = nullptr) {
         auto mark = graph.mark();
@@ -309,12 +365,12 @@ Area AreaQuote::change(const native_share::Plan &plan, std::optional<Region> *re
     return model->change<AreaModel::PlanOverlay>(plan, model->region(std::array{&plan}));
 }
 
-bool routing_area_increases(const ModWalker &walker, const pool<Cell *> &boundaries,
-                            const native_share::Plan &plan)
+static bool routing_area_increases(AreaModel &routed, const native_share::Plan &plan,
+                                   const AreaQuote::Region &region, bool require_added_constant_mux)
 {
-    AreaModel routed(walker, boundaries, true);
-    GateDelta gates{};
-    routed.change<AreaModel::PlanOverlay, true>(plan, routed.region(std::array{&plan}), &gates);
+    GateDelta gates;
+    routed.change<AreaModel::PlanOverlay, true>(plan, region, &gates);
+    if (require_added_constant_mux && gates.single_constant_mux <= 0) return false;
 
     // Frozen gate fit from single-binding cases 0001--0350 in
     // run/native_followthrough_20261127/scoring. BitCost IDs: INV, AND, OR, MUX, XOR.
@@ -324,13 +380,41 @@ bool routing_area_increases(const ModWalker &walker, const pool<Cell *> &boundar
     // Weights and the GSCL45nm area quantum are in 10^-9 library area units.
     constexpr std::int64_t area_quantum = 469300000;
     __int128 score = 0;
-    for (std::size_t op = 0; op < gates.size(); ++op)
-        score += __int128(weights[op]) * gates[op];
+    for (std::size_t op = 0; op < weights.size(); ++op)
+        score += __int128(weights[op]) * gates.operations[op];
     // Round to the nearest area lattice point, directing a half-quantum tie to zero.
     const bool increases = 2 * score > area_quantum;
-    log("NATIVE_SHARE routing_area_delta=%.9f veto=%d\n",
-        double(score) / 1000000000.0, int(increases));
+    const double area = double(score) / 1000000000.0;
+    if (require_added_constant_mux)
+        log("NATIVE_SHARE %s routing_area_delta=%.9f single_constant_mux_delta=%d veto=%d\n",
+            plan.kind, area, gates.single_constant_mux, int(increases));
+    else
+        log("NATIVE_SHARE routing_area_delta=%.9f veto=%d\n", area, int(increases));
     return increases;
+}
+
+RoutingAreaQuote::RoutingAreaQuote(const ModWalker &walker, const pool<Cell *> &boundaries)
+    : model(std::make_unique<AreaModel>(walker, boundaries, true)) {}
+RoutingAreaQuote::~RoutingAreaQuote() = default;
+
+bool RoutingAreaQuote::increases(const native_share::Plan &plan, const AreaQuote::Region &region,
+                                 bool require_added_constant_mux)
+{
+    return routing_area_increases(*model, plan, region, require_added_constant_mux);
+}
+
+std::pair<Area, Area> RoutingAreaQuote::liberty_areas(const native_share::Plan &plan,
+                                                  const AreaQuote::Region &region,
+                                                  const std::string &liberty_path)
+{
+    return model->liberty_areas(plan, region, liberty_cover::library(liberty_path), liberty_baseline);
+}
+
+bool routing_area_increases(const ModWalker &walker, const pool<Cell *> &boundaries,
+                            const native_share::Plan &plan)
+{
+    AreaModel routed(walker, boundaries, true);
+    return routing_area_increases(routed, plan, routed.region(std::array{&plan}), false);
 }
 
 pool<Cell *> AreaQuote::live_after(const Rewrite &rewrite) const

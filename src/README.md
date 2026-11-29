@@ -7,12 +7,16 @@
 | 历史多输出共享插件 | [current](current/) | [current/pass.cpp](current/pass.cpp) |
 | 旧 XLS 移植版 | Git 提交 `8e9c6a8` 中的 `src/xls_port/` | 同一提交中的 `src/xls_port/pass.cpp` |
 
+## 根入口使用的第六轮前端
+
+[word_rewrite.cpp](sixth_plugins/word_rewrite.cpp) 在 Yosys 读取原始 Verilog 后处理整乘积 MUX、四因子平衡树和直接输出加法。`combined_flow.py` 调度原生共享、两个 MUX pass 和 Booth＋Dadda。[adder_protection.cpp](sixth_plugins/adder_protection.cpp) 在位级 RTLIL 上识别并估算可替换的门组，为两条映射路径写出同一份带 FAX1 和 HAX1 的网表。FA 先按原足迹排序，剩余 HA 按共享普通门分组，用同一套 Liberty 覆盖比较保留和展开。组合保护的完整报价若高于裸网表，则清空保护清单。DC 在链接后从实例清单设置 `dont_touch`。构建命令和 `--mapper` 用法见根 README。
+
 ## 独立字级共享优化
 
 1. [pass.cpp](native_share/pass.cpp) 从粗粒度 RTLIL 网表建立驱动、扇出及可观察边界。字级有回接的部分保留原接线，其它部分可以单独处理。
 2. [binding.cpp](native_share/binding.cpp) 汇总各算术结果的使用条件。两两互斥且接线无环的运算可以绑定到一台算术单元。各条加数、乘积的符号、位宽、交换方向及输入 MUX 均体现在候选接线里。
 3. [lifting.cpp](native_share/lifting.cpp) 从原 MUX 的各数据分支追踪算术源，构造把选择移到操作数侧的接法。若多个输出 MUX 共用生产者，既给单个输出报价，也给同时改这些输出的方案报价。
-4. [area.cpp](current/area.cpp) 按测试库标定的位级面积，对完整候选及原接法比较。仍有其它用途的原运算继续计价；不同输出共用的逻辑只计一次。一次 `opt_share` 最多提交一个严格降低估计面积的方案。Yosys 的 `opt -full` 再次调入时，按当时的网表重建各使用条件。
+4. [area.cpp](current/area.cpp) 按测试库标定的位级面积，对完整候选及原接法比较。仍有其它用途的原运算继续计价；不同输出共用的逻辑只计一次。绑定候选依次通过原路由面积检查和局部 Liberty 覆盖复核才参与最终选择。被否决后继续比较余下候选。一次 `opt_share` 最多提交一个严格降低估计面积的可行方案。Yosys 的 `opt -full` 再次调入时，按当时的网表重建各使用条件。
 
 ## 历史多输出共享插件
 

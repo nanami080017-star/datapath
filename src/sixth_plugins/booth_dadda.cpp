@@ -393,7 +393,7 @@ struct Kernel {
 	std::vector<SigBit> internal;
 	SigMap aliases;
 
-	Kernel(Form form, const std::string &dump_prefix)
+	explicit Kernel(Form form)
 	{
 		auto spec = booth[form];
 		std::istringstream source(spec.word);
@@ -401,11 +401,7 @@ struct Kernel {
 		module = design.module(spec.module);
 		replace_accumulator(module);
 		observe_arithmetic(module);
-		if (!dump_prefix.empty())
-			Pass::call(&design, {"write_json", dump_prefix + "_" + spec.name + "_word.json"});
 		Pass::call(&design, "techmap; opt; check -assert");
-		if (!dump_prefix.empty())
-			Pass::call(&design, {"write_json", dump_prefix + "_" + spec.name + "_bits.json"});
 
 		ModWalker graph(&design, module);
 		aliases = graph.sigmap;
@@ -461,7 +457,7 @@ struct BoothDaddaPass : Pass {
 
 	void help() override
 	{
-		log("\n    booth_dadda [-form s32|u32|s33] [selection]\n\n");
+		log("\n    booth_dadda [selection]\n\n");
 		log("Replace selected, live pure products whose operands are provably binary\n");
 		log("for binary module inputs. The limit is the 64-bit output modulo 2^64.\n");
 		log("The default covers signed 32x32, unsigned 32x32 and signed 33x33.\n");
@@ -472,25 +468,8 @@ struct BoothDaddaPass : Pass {
 	{
 		auto start = std::chrono::steady_clock::now();
 		log_header(design, "Executing BOOTH_DADDA pass.\n");
-		std::optional<Form> only;
-		std::string dump_prefix;
-		size_t pos = 1;
-		while (pos < args.size()) {
-			if (args[pos] == "-form" && pos + 1 < args.size()) {
-				const auto &name = args[++pos];
-				for (int form = 0; form < GetSize(booth); ++form)
-					if (name == booth[form].name)
-						only = static_cast<Form>(form);
-				if (!only || name != booth[*only].name)
-					log_cmd_error("Unknown Booth product form: %s\n", name.c_str());
-			} else if (args[pos] == "-dump-kernel" && pos + 1 < args.size()) {
-				dump_prefix = args[++pos];
-			} else {
-				break;
-			}
-			++pos;
-		}
-		extra_args(args, pos, design);
+		// Per-form and kernel-dump switches stay in the archived Booth experiment.
+		extra_args(args, 1, design);
 
 		std::array<std::unique_ptr<Kernel>, booth.size()> kernels;
 		int replaced = 0;
@@ -499,7 +478,7 @@ struct BoothDaddaPass : Pass {
 				continue;
 			std::vector<std::pair<Cell *, Form>> candidates;
 			for (auto cell : module->selected_cells())
-				if (auto form = product_form(cell); form && (!only || *form == *only))
+				if (auto form = product_form(cell); form)
 					candidates.emplace_back(cell, *form);
 			if (candidates.empty())
 				continue;
@@ -522,7 +501,7 @@ struct BoothDaddaPass : Pass {
 			int index = 0;
 			for (auto [cell, form] : accepted) {
 				if (!kernels[form])
-					kernels[form] = std::make_unique<Kernel>(form, dump_prefix);
+					kernels[form] = std::make_unique<Kernel>(form);
 				log("BOOTH_DADDA_REPLACE %s %s %s\n", log_id(module->name), log_id(cell->name),
 				    booth[form].name);
 				kernels[form]->insert(module, cell, index++);

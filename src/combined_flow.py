@@ -1,8 +1,10 @@
-"""Run the measured combined frontend and DC map-only flow from the root CLI."""
+"""Run the sixth optimization frontend with fresh DC or ABC mapping."""
 
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import csv
+from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import re
@@ -10,297 +12,391 @@ import subprocess
 import sys
 from time import monotonic, sleep
 
-ROOT = Path(__file__).resolve().parents[1]
-FOLLOW = ROOT / "run/native_followthrough_20261127"
-JOINT = FOLLOW / "12_joint100"
-ADDERS = FOLLOW / "13_adder_protection"
-ARCHIVE_100 = FOLLOW / "20_combined100"
-ARCHIVE_4900 = FOLLOW / "21_combined5000"
-BOOTH_PLUGIN = FOLLOW / "19_booth_dadda_plugin/build/booth_dadda.so"
-PROTECTED_TCL = ADDERS / "dc_map_protected.tcl"
+from run import ABC, DATASET, LIBERTY, ROOT, THREADS, YOSYS
 
-# Reference the exact measured selectors and tool configuration on bm6.
-sys.dont_write_bytecode = True
-sys.path[:0] = [str(path) for path in (JOINT / "runner", JOINT / "wide", ADDERS)]
-from common import (ARCHIVE, DATABASE, DATASET, DC, ENROLLMENT, LIBERTY, PLUGIN,
-                    PLUGIN_SOURCES, PREFIX, SETTINGS, TCL, THREADS, YOSYS, atomic_text,
-                    dc_environment, load, rtl, rows, sha, timed, write)
-from dc import LICENSE_BUSY, verify_dc_artifacts
-from frontend import EXPERIMENTAL_KINDS, pass_records
-from premap import Graph, rewrite, select
-from protect_fa import areas
+SOURCE = ROOT / "src"
+NATIVE = ROOT / "build/native_share/native_share.so"
+NATIVE_SOURCES = NATIVE.with_suffix(".so.sources.sha256")
+SIXTH_BUILD = ROOT / "build/sixth_plugins"
+MUX_NETWORK = SIXTH_BUILD / "mux_network_trial.so"
+MUX_ROUTES = SIXTH_BUILD / "mux_route_share.so"
+NARROW = SIXTH_BUILD / "narrow_booth.so"
+BOOTH = SIXTH_BUILD / "booth_dadda.so"
+ADDER_PROTECTION = SIXTH_BUILD / "adder_protection.so"
+WORD_REWRITE = SIXTH_BUILD / "word_rewrite.so"
+FRONT_PLUGINS = (NATIVE, BOOTH, MUX_NETWORK, MUX_ROUTES, ADDER_PROTECTION, WORD_REWRITE)
+DC = Path("/hpc2ssd/Edatools/synopsys/design_compiler/Y-2026.03-SP2/bin/dc_shell")
+DC_TCL = SOURCE / "dc/dc_map.tcl"
+PROTECTED_TCL = SOURCE / "dc/dc_map_protected.tcl"
+DATABASE = ROOT / "build/dc/gscl45nm.db"
 
-TOOLS = {"yosys": YOSYS, "dc_shell": DC, "dc_map.tcl": TCL, "gscl45nm.db": DATABASE,
-         "gscl45nm.lib": LIBERTY}
-FLOW_DEPENDENCIES = (
-    YOSYS.parent.parent / "share/yosys/techmap.v",
-    JOINT / "runner/common.py", JOINT / "runner/dc.py", JOINT / "runner/frontend.py",
-    JOINT / "wide/protect_fa.py", JOINT / "wide/treat_wide.py", ADDERS / "premap.py",
-)
-# The three passes between synth and Booth replay the prefix of synth's fine stage.
-COMBINED_STAGES = (
+SETTINGS = ("product_extract", "sum_extract", "sum_binding")
+PREFIX = (f"scratchpad -set datapath.liberty {LIBERTY}",
+          *(f"scratchpad -set native_share.{name} 1" for name in SETTINGS))
+# Resume the prefix of synth's fine stage before the MUX and Booth passes.
+FRONT_STAGES = (
+    "sixth_word_rewrite",
     "synth -top tc -noabc -run begin:fine", "opt -fast -full", "memory_map", "opt -full",
-    "booth_dadda", "techmap", "opt -fast", "hierarchy -check", "stat", "check -assert",
-    "write_verilog -noattr raw_premap.v",
+    "mux_network_trial", "mux_route_share", f'plugin -i "{NARROW}"',
+    "narrow_booth -prepare", "booth_dadda", "narrow_booth -finish",
+    "techmap", "opt -fast", "hierarchy -check", "stat", "check -assert",
+    "write_verilog -noattr raw_premap.v", f'read_liberty -lib "{LIBERTY}"',
+    "adder_protect -manifest protected_instances.txt",
+    "write_verilog -noattr premap.v",
 )
 FORMS = ("s32", "u32", "s33")
-REPLACED = re.compile(r"^BOOTH_DADDA_REPLACE tc (\S+) (\S+)$", re.M)
-METRIC = re.compile(r"^BOOTH_DADDA_SECONDS ([\d.]+) BOOTH_DADDA_PEAK_KIB (\d+) PRODUCTS \d+$", re.M)
-COLUMNS = (
-    "case", "CombArea", "elapsed_s", "front_s", "dc_s", "dc_compile_s", "front_rss_kib", "rss_kib",
-    "products", *FORMS, "fax", "hax", "native_word_commits", "booth_pass_s", "mapping_origin",
-    "license_retries",
+REPLACED = re.compile(r"^BOOTH_DADDA_REPLACE tc \S+ (\S+)$", re.M)
+BOOTH_METRIC = re.compile(
+    r"^BOOTH_DADDA_SECONDS ([\d.]+) BOOTH_DADDA_PEAK_KIB (\d+) PRODUCTS \d+$", re.M)
+ACCEPT = re.compile(r"^NATIVE_SHARE accept kind=(\S+)", re.M)
+EXPERIMENTAL_KINDS = ("product_extract", "sum_value", "sum_csa", "binding_sum_value", "binding_sum_csa")
+MUX_NETWORK_METRIC = re.compile(
+    r"^MUX_NETWORK_TRIAL proposals=(\d+) commits=(\d+) runtime_s=([\d.]+)$", re.M)
+MUX_ROUTE_METRIC = re.compile(
+    r"^MUX_ROUTE_SHARE seeds=\d+ proposals=(\d+) commits=(\d+) runtime_s=([\d.]+) peak_kib=(\d+)$", re.M)
+MUX_COLUMNS = (
+    "mux_network_proposals", "mux_network_commits", "mux_network_search_s",
+    "mux_route_proposals", "mux_route_commits", "mux_route_search_s", "mux_route_peak_kib",
 )
+RTL_FEATURES = ("product_mux4", "tree16", "tree8", "ripple")
+RTL_REWRITE_METRIC = re.compile(
+    r"^SIXTH_RTL_REWRITE product_mux4=(\d+) tree16=(\d+) tree8=(\d+) ripple=(\d+)"
+    r" runtime_s=([\d.eE+-]+)$", re.M)
+ADDER_METRIC = re.compile(r"^ADDER_PROTECT FAX1=(\d+) HAX1=(\d+) removed=(\d+)$", re.M)
+DC_AREA = re.compile(r"^Combinational area:\s+([0-9.eE+-]+)\s*$", re.M)
+DC_COMPILE = re.compile(r"^DC_MAPPING_SECONDS ([0-9.]+)$", re.M)
+DC_VERSION = re.compile(r"^\s*(Version [^\n]+)", re.M)
+LICENSE_BUSY = "licenses are in use. (SEC-50)"
 
 
-def front_script(case):
-    return PREFIX + "\n".join((f'read_verilog "{rtl(case)}"', *COMBINED_STAGES)) + "\n"
+def sha(path):
+    digest = sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-def prepare(case, out, cpus, env, manifest, manifest_sha):
-    atomic_text(out / "front.ys", front_script(case))
-    front = timed("front", [YOSYS, "-g", "-QT", "-m", PLUGIN, "-m", BOOTH_PLUGIN,
-                            "-s", "front.ys"], out, cpus, env)
-    if front["exit"]:
-        raise RuntimeError(f"{case}: Yosys exited with {front['exit']}, see {out / 'front.log'}")
+def load(path):
+    return json.loads(path.read_text())
+
+
+def atomic_text(path, text):
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(text)
+    temporary.replace(path)
+
+
+def write(path, obj):
+    atomic_text(path, json.dumps(obj, indent=2) + "\n")
+
+
+def rtl(case):
+    return DATASET / "case" / case / "tc.v"
+
+
+def launch_timed(name, arguments, folder, cpus, env):
+    command = [
+        "taskset", "--cpu-list", ",".join(map(str, cpus)), "/usr/bin/time",
+        "-f", "%e,%M", "-o", f"{name}.time", *map(str, arguments),
+    ]
+    with (folder / f"{name}.log").open("wb") as log:
+        process = subprocess.Popen(command, cwd=folder, env=env, stdout=log, stderr=subprocess.STDOUT)
+    return process, command
+
+
+def finish_timed(name, folder, process, command):
+    code = process.wait()
+    wall, rss = (folder / f"{name}.time").read_text().splitlines()[-1].split(",")
+    return {"command": command, "exit": code, "wall_s": float(wall), "peak_kib": int(rss)}
+
+
+def timed(name, arguments, folder, cpus, env):
+    return finish_timed(name, folder, *launch_timed(name, arguments, folder, cpus, env))
+
+
+def front_script(source):
+    return "\n".join((*PREFIX, f'read_verilog "{source}"', *FRONT_STAGES)) + "\n"
+
+
+def prepare(case, out, cpus, manifest, manifest_sha, front):
     log = (out / "front.log").read_text()
-    ((booth_s, booth_rss),) = METRIC.findall(log)
-    products = Counter(form for _, form in REPLACED.findall(log))
-    accepts = Counter(row["kind"] for part in pass_records(log) for row in part["accepts"])
+    ((booth_s, booth_rss),) = BOOTH_METRIC.findall(log)
+    (network,) = MUX_NETWORK_METRIC.findall(log)
+    (route,) = MUX_ROUTE_METRIC.findall(log)
+    mux_metrics = dict(zip(MUX_COLUMNS, (
+        int(network[0]), int(network[1]), float(network[2]),
+        int(route[0]), int(route[1]), float(route[2]), int(route[3]),
+    )))
+    products = Counter(REPLACED.findall(log))
+    accepts = Counter(ACCEPT.findall(log))
 
-    started = monotonic()
-    raw, target = out / "raw_premap.v", out / "premap.v"
-    graph_flow = (f'read_liberty -lib "{LIBERTY}"\nread_verilog "{raw}"\n'
-                  "hierarchy -check -top tc\ncheck -assert\nwrite_json input.json\n")
-    atomic_text(out / "input.ys", graph_flow)
-    read_input = timed("input", [YOSYS, "-QT", "-s", "input.ys"], out, cpus, env)
-    if read_input["exit"]:
-        raise RuntimeError(f"{case}: Yosys exited with {read_input['exit']}, see {out / 'input.log'}")
-    graph = Graph(load(out / "input.json")["modules"]["tc"])
-    source = raw.read_text().splitlines(keepends=True)
-    selected = select(graph, source, areas(LIBERTY))
-    if selected:
-        atomic_text(target, rewrite(source, selected))
-    else:
-        target.symlink_to(raw.name)
-    protection = out / "protected_instances.txt"
-    atomic_text(protection, "".join(sorted(f"{row['type']} {row['instance']}\n" for row in selected)))
-    adder_prep_s = monotonic() - started
+    ((fax, hax, removed),) = ADDER_METRIC.findall(log)
+    protected = {kind: int(count) for kind, count in (("FAX1", fax), ("HAX1", hax)) if int(count)}
+    artifacts = ("raw_premap.v", "premap.v", "protected_instances.txt")
+
+    ((*rewrite_counts, rewrite_seconds),) = RTL_REWRITE_METRIC.findall(log)
+    source = str(rtl(case).relative_to(ROOT))
+    rtl_rewrite = {
+        "path": source,
+        "changes": {name: {"status": "rewritten" if count != "0" else "unchanged", "rewritten": int(count)}
+                    for name, count in zip(RTL_FEATURES, rewrite_counts)},
+        "wall_s": float(rewrite_seconds),
+    }
+    rtl_sha256 = manifest["inputs_sha256"][source]
     prepared = {
         "case": case, "status": "prepared",
-        "artifacts": {path.name: sha(path) for path in (raw, target, protection)},
-        "protected": dict(Counter(row["type"] for row in selected)),
-        "removed_primitives": sum(len(row["removed"]) for row in selected),
+        "artifacts": {name: sha(out / name) for name in artifacts},
+        "protected": protected,
+        "removed_primitives": int(removed),
         "products": dict(products), "native_accepts": dict(accepts),
-        "physical_cpus": cpus,
-        "identity": {"rtl_sha256": manifest["inputs_sha256"][str(rtl(case).relative_to(ROOT))],
+        "physical_cpus": cpus, "rtl_rewrite": rtl_rewrite,
+        "identity": {"rtl_sha256": rtl_sha256, "frontend_rtl_sha256": rtl_sha256,
                      "experiment_inputs_sha256": manifest_sha, "tool_sha256": manifest["tool_sha256"]},
-        "front_s": round(front["wall_s"] + adder_prep_s, 6),
-        "timing": {"yosys_front": front, "adder_input_parse": read_input, "adder_prep_s": adder_prep_s,
+        "front_s": front["wall_s"],
+        "timing": {"yosys_front": front,
                    "booth_pass_s": float(booth_s), "booth_pass_peak_kib": int(booth_rss)},
+        "mux_trials": mux_metrics,
     }
     write(out / "preparation.json", prepared)
-    (out / "input.json").unlink()
     return prepared
 
 
-def read_dc_result(dc):
-    execution = dc / "execution.json"
-    saved = load(execution)
-    runtime = saved["runtime"]
-    log = dc / f"dc_attempt_{saved['attempt']:04d}.log"
-    if runtime["exit"]:
-        raise RuntimeError(f"DC exited with {runtime['exit']}, see {log}")
-    return {"status": "mapped", "license_retries": saved["attempt"] - 1, **runtime,
-            **verify_dc_artifacts(dc, log, None)}
+def dc_environment():
+    raw = subprocess.check_output([
+        "bash", "-ec", "source /usr/local/Modules/init/bash && "
+        "module use /hpc2ssd/Edatools/system/modules-5.2/modulefiles && "
+        "module load tools/Misc/lic/eda && env -0",
+    ])
+    env = dict(entry.split("=", 1) for entry in os.fsdecode(raw).rstrip("\0").split("\0"))
+    env["YOSYS_MAX_THREADS"] = str(THREADS)
+    return env
 
 
-def map_dc(case, out, cpus, protect):
+def map_dc(out, cpus, _env, prepared, manifest):
     dc = out / "dc"
     dc.mkdir()
+    protected = out / "protected_instances.txt"
+    protect = bool(prepared["protected"])
+    script = PROTECTED_TCL if protect else DC_TCL
     (out / DATABASE.name).symlink_to(DATABASE)
-    (dc / "premap.v").symlink_to(out / "premap.v")
+    (out / "dc_map.tcl").symlink_to(script)
+    (dc / "premap.v").symlink_to("../premap.v")
     if protect:
-        (dc / "protected_instances.txt").symlink_to(out / "protected_instances.txt")
-    run_tcl = PROTECTED_TCL if protect else TCL
-    (out / "dc_map.tcl").symlink_to(run_tcl)
+        (dc / protected.name).symlink_to(Path("..") / protected.name)
+    identity = {
+        **{name: prepared["artifacts"][name] for name in ("premap.v", protected.name)},
+        "tool_sha256": manifest["tool_sha256"],
+        "tcl_sha256": manifest["tool_sha256"][script.name],
+    }
 
     env = dc_environment()
     attempt = 0
     while True:
         attempt += 1
         label = f"dc_attempt_{attempt:04d}"
-        runtime = timed(label, ["/bin/bash", DC, "-f", run_tcl], dc, cpus, env)
-        if not runtime["exit"]:
+        runtime = timed(label, ["/bin/bash", DC, "-f", script], dc, cpus, env)
+        log = dc / f"{label}.log"
+        text = log.read_text(errors="replace")
+        if not (runtime["exit"] and LICENSE_BUSY in text and "\nDC_MAP_ONLY=true\n" not in text):
             break
-        log = (dc / f"{label}.log").read_text(errors="replace")
-        if LICENSE_BUSY not in log or "\nDC_MAP_ONLY=true\n" in log:
-            break
-        print(f"{case} 等待 DC 许可证 (SEC-50)", flush=True)
+        print(f"{out.name} 等待 DC 许可证 (SEC-50)", flush=True)
         sleep(12)
-    write(dc / "execution.json", {"attempt": attempt, "runtime": runtime})
-    return read_dc_result(dc)
+    write(dc / "execution.json", {"attempt": attempt, "runtime": runtime, "identity": identity})
+    if runtime["exit"]:
+        raise RuntimeError(f"DC exited with {runtime['exit']}, see {log}")
+    if "\nDC_MAP_ONLY=true\n" not in text or "\nDC_BACKEND_COMPLETE\n" not in text:
+        raise RuntimeError(f"DC map-only did not complete, see {log}")
+    mapped = dc / "dc_mapped.v"
+    report = dc / "dc_area.rpt"
+    if not mapped.stat().st_size:
+        raise RuntimeError(f"DC produced an empty netlist, see {log}")
+    (out / "netlist.v").symlink_to("dc/dc_mapped.v")
+    return {
+        "status": "mapped", "license_retries": attempt - 1, **runtime,
+        "CombArea": DC_AREA.search(report.read_text())[1], "dc_compile_s": float(DC_COMPILE.search(text)[1]),
+        "dc_version": DC_VERSION.search(text)[1].strip(), "dc_log": str(log),
+        "dc_area_report": str(report), "dc_area_report_sha256": sha(report),
+        "mapped": str(mapped), "mapped_sha256": sha(mapped), "identity": identity,
+    }
 
 
-def write_case(out, prepared, mapping, origin):
+def abc_script():
+    from run import abc_mapping_script
+
+    # Reimporting Verilog expressions recreates word operators. Retain library cells as black boxes.
+    return (f'read_liberty -lib "{LIBERTY}"\nread_verilog premap.v\n'
+            "hierarchy -check -top tc\ntechmap\n" + abc_mapping_script())
+
+
+def map_abc(out, cpus, env, prepared, manifest):
+    atomic_text(out / "abc.ys", abc_script())
+    runtime = timed("abc", [YOSYS, "-QT", "-s", "abc.ys"], out, cpus, env)
+    if runtime["exit"]:
+        raise RuntimeError(f"{out.name}: ABC mapping exited with {runtime['exit']}, see {out / 'abc.log'}")
+    mapped = out / "netlist.v"
+    report = out / "area.json"
+    area = load(report)["design"]
+    return {
+        "status": "mapped", **runtime, "CombArea": area["area"] - area["sequential_area"],
+        "abc_log": str(out / "abc.log"), "abc_area_report": str(report),
+        "abc_area_report_sha256": sha(report), "mapped": str(mapped), "mapped_sha256": sha(mapped),
+        "identity": {"premap.v": prepared["artifacts"]["premap.v"], "tool_sha256": manifest["tool_sha256"]},
+    }
+
+
+def write_case(out, prepared, mapping, mapper):
     timing, products, protected = (prepared[key] for key in ("timing", "products", "protected"))
-    front, dc = prepared["front_s"], mapping["wall_s"]
-    front_rss = max(entry["peak_kib"] for entry in (timing["yosys_front"], timing["adder_input_parse"],
-                                                   timing.get("protected_parse")) if entry is not None)
+    front, backend = prepared["front_s"], mapping["wall_s"]
+    origin = f"fresh_{mapper}"
     row = {
-        "case": out.name, "CombArea": mapping["CombArea"], "elapsed_s": round(front + dc, 6),
-        "front_s": front, "dc_s": dc, "dc_compile_s": mapping["dc_compile_s"],
-        "front_rss_kib": front_rss, "rss_kib": mapping["peak_kib"],
-        "products": sum(products.values()), **{form: products.get(form, 0) for form in FORMS},
+        "case": out.name, "CombArea": mapping["CombArea"], "elapsed_s": round(front + backend, 6),
+        "front_s": front, f"{mapper}_s": backend,
+        "front_rss_kib": timing["yosys_front"]["peak_kib"],
+        "rss_kib": mapping["peak_kib"], "products": sum(products.values()),
+        **{form: products.get(form, 0) for form in FORMS},
         "fax": protected.get("FAX1", 0), "hax": protected.get("HAX1", 0),
         "native_word_commits": sum(prepared["native_accepts"].get(kind, 0) for kind in EXPERIMENTAL_KINDS),
-        "booth_pass_s": timing["booth_pass_s"], "mapping_origin": origin,
-        "license_retries": mapping["license_retries"],
+        "booth_pass_s": timing["booth_pass_s"], "mapping_origin": origin, **prepared["mux_trials"],
+        "rtl_rewrite_s": prepared["rtl_rewrite"]["wall_s"],
     }
-    (out / "netlist.v").symlink_to("dc/dc_mapped.v")
+    if mapper == "dc":
+        row.update(dc_compile_s=mapping["dc_compile_s"], license_retries=mapping["license_retries"])
     write(out / "mapping.json", {**mapping, "measurement_origin": origin,
                                   "preparation_sha256": sha(out / "preparation.json")})
     write(out / "result.json", row)
     return row
 
 
-def measured_cases(profile, rtl_sha):
-    recent_path, early_path = [archive / "inputs.json" for archive in (ARCHIVE_4900, ARCHIVE_100)]
-    recent, early = load(recent_path), load(early_path)
-    keys = ("dc_release", "settings", "candidate_plugin_sha256", "candidate_plugin_build_manifest_sha256",
-            "booth_plugin_sha256", "protected_tcl_sha256")
-    for recorded, deps_key in ((recent, "flow_dependencies_sha256"), (early, "proof_and_flow_dependencies")):
-        if (any(recorded[key] != profile[key] for key in keys)
-                or any(recorded["tool_sha256"][key] != digest for key, digest in profile["tool_sha256"].items())
-                or any(recorded[deps_key][path] != digest for path, digest in profile["flow_dependencies_sha256"].items())):
-            return {}, {}, None
-    base = Path(recent["archive_manifest"])
-    manifest_shas = {path.parent: sha(path) for path in (recent_path, early_path)}
-    if manifest_shas[ARCHIVE_100] != recent["previous_inputs_sha256"]:
-        raise ValueError(f"Archived profile changed: {early_path}")
-    if sha(base) != recent["archive_manifest_sha256"]:
-        raise ValueError(f"Archived input inventory changed: {base}")
-    if sha(ENROLLMENT) != recent["enrollment_sha256"][str(ENROLLMENT)]:
-        raise ValueError(f"Archived enrollment changed: {ENROLLMENT}")
-    original = load(base)["rtl_sha256"]
-    early_cases = {row["case"] for row in rows(ENROLLMENT)}
-    matches = {}
-    for case, digest in rtl_sha.items():
-        if digest != original[case]:
-            continue
-        archive = ARCHIVE_100 if case in early_cases else ARCHIVE_4900
-        stages = (archive / "cases" / case / "front.ys").read_text().splitlines()
-        if archive == ARCHIVE_100:
-            checkpoints = {"write_rtlil word.il", "write_rtlil trial.il"}
-            stages = [stage for stage in stages if stage not in checkpoints]
-        if stages == front_script(case).splitlines():
-            matches[case] = archive
-    evidence = {str(archive / "inputs.json"): digest for archive, digest in manifest_shas.items()}
-    return matches, evidence, recent["yosys_version"]
+def source_commit(repo):
+    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
 
 
-def use_archived_case(case, out, archive, manifest_sha, case_sha):
-    prior = archive / "cases" / case
-    prepared = load(prior / "preparation.json")
-    identity = prepared["identity"]
-    if archive == ARCHIVE_100:
-        frontend = JOINT / "cases" / case / "word/frontend.json"
-        if sha(frontend) != prepared["inputs_and_proofs_sha256"][str(frontend)]:
-            raise ValueError(f"Archived case inputs changed: {frontend}")
-        rtl_sha = load(frontend)["rtl_sha256"]
-        # Case 4606's stage20 receipt binds an earlier DC result with the exact same premap.
-        dc = Path(load(prior / "mapping.json")["mapped"]).parent
+def profile(mapper, env, output):
+    yosys_version = subprocess.check_output([str(YOSYS), "-V"], env=env, text=True).strip()
+    tools = {"yosys": YOSYS, LIBERTY.name: LIBERTY}
+    repositories = [ROOT, ROOT / "tools/yosys", DATASET]
+    if mapper == "dc":
+        tools.update(dc_shell=DC, **{path.name: path for path in (DC_TCL, PROTECTED_TCL, DATABASE)})
+        backend = {"dc_release": DC.parents[1].name, "mapping": "DC set_map_only true, compile, report_area"}
     else:
-        rtl_sha = identity["rtl_sha256"]
-        dc = prior / "dc"
-    if (prepared["case"], identity["experiment_inputs_sha256"], rtl_sha) != (case, manifest_sha, case_sha):
-        raise ValueError(f"Archived case identity changed: {prior / 'preparation.json'}")
-    mapping = read_dc_result(dc)
-    dc_identity = load(dc / "execution.json")["identity"]
-    if (dc_identity["tool_sha256"] != identity["tool_sha256"]
-            or any(dc_identity[name] != prepared["artifacts"][name] for name in ("premap.v", "protected_instances.txt"))):
-        raise ValueError(f"Archived DC inputs differ from {prior / 'preparation.json'}")
-    (out / "dc").symlink_to(dc, target_is_directory=True)
-    for name in ("front.ys", "front.log", "front.time", "premap.v", "protected_instances.txt", "preparation.json"):
-        (out / name).symlink_to(prior / name)
-    return write_case(out, prepared, mapping, "archived_dc_report")
+        tools["abc"] = ABC
+        repositories.append(ROOT / "tools/abc")
+        backend = {
+            "abc_version": subprocess.check_output(
+                [str(ABC), "-c", "version"], env=env, cwd=output, text=True).strip(),
+            "mapping": abc_script().splitlines(),
+        }
 
-
-def current_profile():
+    plugin_sources = sorted(
+        path for path in (SOURCE / "sixth_plugins").rglob("*")
+        if path.is_file() and "tests" not in path.parts
+        and (path.suffix in (".cpp", ".h", ".mk", ".v") or path.name == "Makefile")
+    )
+    dependencies = [
+        Path(__file__).resolve(), ROOT / "tools/env.sh",
+        YOSYS.parent.parent / "share/yosys/techmap.v", NATIVE_SOURCES, *plugin_sources,
+        *(SOURCE / "current" / name for name in (
+            "output_network.cpp", "macc_matching.cpp", "selector_lifting.cpp", "selector_lifting.h", "rewrite.cpp",
+        )),
+    ]
     return {
-        "settings": list(SETTINGS),
-        "dc_release": DC.parents[1].name,
-        "tool_sha256": {name: sha(path) for name, path in TOOLS.items()},
-        "candidate_plugin": str(PLUGIN), "candidate_plugin_sha256": sha(PLUGIN),
-        "candidate_plugin_build_manifest": str(PLUGIN_SOURCES),
-        "candidate_plugin_build_manifest_sha256": sha(PLUGIN_SOURCES),
-        "booth_plugin": str(BOOTH_PLUGIN), "booth_plugin_sha256": sha(BOOTH_PLUGIN),
-        "protected_tcl": str(PROTECTED_TCL), "protected_tcl_sha256": sha(PROTECTED_TCL),
-        "flow_dependencies_sha256": {str(path): sha(path) for path in FLOW_DEPENDENCIES},
+        "flow": "optimized", "profile": "sixth", "mapper": mapper, "yosys_version": yosys_version,
+        "frontend": [*PREFIX, 'read_verilog "<case original RTL>"', *FRONT_STAGES],
+        "settings": list(SETTINGS), **backend,
+        "source_commits": {str(repo.relative_to(ROOT)): source_commit(repo) for repo in repositories},
+        "tool_sha256": {name: sha(path) for name, path in tools.items()},
+        "tool_paths": {name: str(path) for name, path in tools.items()},
+        "plugins_sha256": {str(path.relative_to(ROOT)): sha(path) for path in (*FRONT_PLUGINS, NARROW)},
+        "flow_dependencies_sha256": {str(path.relative_to(ROOT)): sha(path) for path in dependencies},
+        "elapsed_s": "Frontend and successful mapping process wall times",
     }
 
 
-def run_combined(numbers, output, env, slots, groups, jobs, now):
-    cases = [f"case_{number:04d}" for number in numbers]
-    rtl_sha = {case: sha(rtl(case)) for case in cases}
-    profile = current_profile()
-    archived, archive_manifests, yosys_version = measured_cases(profile, rtl_sha)
-    if yosys_version is None:
-        yosys_version = subprocess.check_output([str(YOSYS), "-V"], env=env, text=True).strip()
-    manifest = {
-        "flow": "optimized", "yosys_version": yosys_version,
-        "frontend": [*PREFIX.splitlines(), *COMBINED_STAGES],
-        "mapping": "DC set_map_only true, compile, report_area; no SDC",
-        "created": now.isoformat(), "arguments": sys.argv[1:],
-        "resources": {"max_concurrent_cases": jobs, "YOSYS_MAX_THREADS": THREADS,
-                      "physical_cpu_groups": groups},
-        "runner_sha256": sha(ROOT / "run.py"), "combined_flow_sha256": sha(Path(__file__)),
-        "source_commits": {str(repo.relative_to(ROOT)): subprocess.check_output(
-            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-            for repo in (ROOT / "tools/yosys", DATASET)},
-        "inputs_sha256": {str(LIBERTY.relative_to(ROOT)): profile["tool_sha256"]["gscl45nm.lib"],
-                          **{str(rtl(case).relative_to(ROOT)): digest for case, digest in rtl_sha.items()}},
-        "archive_manifests_sha256": archive_manifests,
-        **profile,
-    }
-    write(output / "run.json", manifest)
+def complete_case(process, command, out, cpus, env, manifest_sha):
+    front = finish_timed("front", out, process, command)
+    if front["exit"]:
+        raise RuntimeError(f"{out.name}: Yosys exited with {front['exit']}, see {out / 'front.log'}")
+    worker = [
+        "taskset", "--cpu-list", ",".join(map(str, cpus)), sys.executable, "-B", "-m",
+        "src.combined_flow", str(out), manifest_sha, json.dumps(front),
+    ]
+    with (out / "worker.log").open("w") as log:
+        result = subprocess.run(worker, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise RuntimeError(f"{out.name}: worker exited with {result.returncode}, see {out / 'worker.log'}")
+    return load(out / "result.json")
 
-    def run(case):
-        out = output / case
-        out.mkdir()
-        if case in archived:
-            archive = archived[case]
-            return use_archived_case(case, out, archive, archive_manifests[str(archive / "inputs.json")],
-                                     rtl_sha[case])
-        cpus = slots.get()
-        try:
-            command = ["taskset", "--cpu-list", ",".join(map(str, cpus)),
-                       sys.executable, "-B", "-m", "src.combined_flow", str(out)]
-            with (out / "worker.log").open("w") as log:
-                process = subprocess.run(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
-            if process.returncode:
-                raise RuntimeError(f"{case}: worker exited with {process.returncode}, see {out / 'worker.log'}")
-            return load(out / "result.json")
-        finally:
-            slots.put(cpus)
 
-    with (output / "results.csv").open("w", newline="") as stream, \
-            ThreadPoolExecutor(max_workers=len(groups)) as pool:
-        writer = csv.DictWriter(stream, fieldnames=COLUMNS)
+def run_cases(cases, output, env, groups, manifest_sha):
+    with (output / "launch.csv").open("w", newline="") as stream, ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        writer = csv.writer(stream)
+        writer.writerow(("case", "pid", "started_monotonic_s"))
+
+        def launch(case, cpus):
+            out = output / case
+            out.mkdir()
+            atomic_text(out / "front.ys", front_script(rtl(case)))
+            args = [YOSYS, "-g", "-QT", *(arg for p in FRONT_PLUGINS for arg in ("-m", p)), "-s", "front.ys"]
+            process, command = launch_timed("front", args, out, cpus, env)
+            writer.writerow((case, process.pid, monotonic()))
+            stream.flush()
+            return pool.submit(complete_case, process, command, out, cpus, env, manifest_sha)
+
+        queue = iter(cases)
+        # Only this thread starts frontend processes. A CPU group stays with its case through mapping.
+        running = {launch(next(queue), cpus): cpus for cpus in groups}
+        while running:
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                cpus = running.pop(future)
+                row = future.result()
+                case = next(queue, None)
+                if case is not None:
+                    running[launch(case, cpus)] = cpus
+                yield row
+
+
+def run_combined(numbers, output, env, groups, jobs, now, mapper):
+    cases = sorted(f"case_{number:04d}" for number in numbers)
+    manifest = profile(mapper, env, output)
+    inputs = {str(rtl(case).relative_to(ROOT)): sha(rtl(case)) for case in cases}
+    manifest.update(
+        created=now.isoformat(), arguments=sys.argv[1:],
+        resources={"max_concurrent_cases": jobs, "YOSYS_MAX_THREADS": THREADS, "physical_cpu_groups": groups},
+        runner_sha256=sha(ROOT / "run.py"),
+        inputs_sha256={str(LIBERTY.relative_to(ROOT)): manifest["tool_sha256"][LIBERTY.name], **inputs},
+    )
+    manifest_path = output / "run.json"
+    write(manifest_path, manifest)
+    manifest_sha = sha(manifest_path)
+
+    mapper_columns = ("dc_s", "dc_compile_s") if mapper == "dc" else ("abc_s",)
+    columns = (
+        "case", "CombArea", "elapsed_s", "front_s", *mapper_columns, "front_rss_kib", "rss_kib",
+        "products", *FORMS, "fax", "hax", "native_word_commits", "booth_pass_s", "mapping_origin",
+        *(("license_retries",) if mapper == "dc" else ()), *MUX_COLUMNS, "rtl_rewrite_s",
+    )
+    with (output / "results.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=columns)
         writer.writeheader()
-        for future in as_completed(pool.submit(run, case) for case in rtl_sha):
-            row = future.result()
+        stream.flush()
+        for row in run_cases(cases, output, env, groups, manifest_sha):
             writer.writerow(row)
             stream.flush()
-            print(f"{row['case']}: CombArea={row['CombArea']}, elapsed={row['elapsed_s']:.6f}s, "
-                  f"DC compile={row['dc_compile_s']:.3f}s ({row['mapping_origin']})", flush=True)
+            detail = f", DC compile={row['dc_compile_s']:.3f}s" if mapper == "dc" else ""
+            print(f"{row['case']}: CombArea={row['CombArea']}, elapsed={row['elapsed_s']:.6f}s"
+                  f"{detail} ({row['mapping_origin']})", flush=True)
     print(f"Results: {output}", flush=True)
 
 
 if __name__ == "__main__":
-    out = Path(sys.argv[1])
-    manifest_path = out.parent / "run.json"
+    path, manifest_sha, front_json = sys.argv[1:]
+    out = Path(path)
+    manifest = load(out.parent / "run.json")
     cpus = sorted(os.sched_getaffinity(0))
-    preparation = prepare(out.name, out, cpus, os.environ, load(manifest_path), sha(manifest_path))
-    mapped = map_dc(out.name, out, cpus, bool(preparation["protected"]))
-    write_case(out, preparation, mapped, "fresh_dc")
+    prepared = prepare(out.name, out, cpus, manifest, manifest_sha, json.loads(front_json))
+    mapper = manifest["mapper"]
+    backend = {"dc": map_dc, "abc": map_abc}[mapper]
+    mapping = backend(out, cpus, os.environ, prepared, manifest)
+    write_case(out, prepared, mapping, mapper)

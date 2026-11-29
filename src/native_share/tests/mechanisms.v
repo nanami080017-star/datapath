@@ -54,3 +54,9 @@ module multiply_control(input [2:0] g, h, j, input s,
     wire select_bit = second_product[4] ^ s;
     assign y = select_bit ? (a + b) : (c + d);
 endmodule
+
+module asymmetric_lift(input [3:0] a, b, c, d, e, f, g, input s, output [3:0] y);
+    wire [3:0] p = a + b;
+    wire [3:0] q = c + d + e + f + g;
+    assign y = s ? q : p;
+endmodule

@@ -47,6 +47,18 @@ public:
     bool same_binding_outputs(const Rewrite &, const Rewrite &, const Rewrite &);
 };
 
+class RoutingAreaQuote {
+    std::unique_ptr<AreaModel> model;
+    std::optional<Area> liberty_baseline;
+public:
+    RoutingAreaQuote(const Yosys::ModWalker &, const Yosys::pool<Yosys::Cell *> &);
+    ~RoutingAreaQuote();
+    bool increases(const native_share::Plan &, const AreaQuote::Region &,
+                   bool require_added_constant_mux = false);
+    std::pair<Area, Area> liberty_areas(const native_share::Plan &, const AreaQuote::Region &,
+                                       const std::string &liberty_path);
+};
+
 bool routing_area_increases(const Yosys::ModWalker &, const Yosys::pool<Yosys::Cell *> &,
                             const native_share::Plan &);
 

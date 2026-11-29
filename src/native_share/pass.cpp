@@ -1,5 +1,6 @@
 #include "candidates.h"
 #include "../current/gate_cost.h"
+#include "../current/liberty_cover.h"
 #include "../../tools/yosys/kernel/topo_scc.h"
 #include <chrono>
 #include <cstring>
@@ -115,6 +116,15 @@ struct Circuit {
     }
 };
 
+static void log_liberty_quote(const Plan &candidate, std::pair<Area, Area> areas, bool veto)
+{
+    auto [before, after] = areas;
+    constexpr double scale = xls_share::liberty_cover::scale;
+    log("NATIVE_SHARE liberty kind=%s size=%d before=%.6f after=%.6f delta=%.6f veto=%d\n",
+        candidate.kind, GetSize(candidate.removed), before / scale, after / scale,
+        (after - before) / scale, int(veto));
+}
+
 static void optimize_module(Design *design, Module *module)
 {
     std::vector<Cell *> arithmetic;
@@ -133,40 +143,63 @@ static void optimize_module(Design *design, Module *module)
             if (!circuit.boundaries.count(cell) && xls_share::eligible(cell, proof))
                 ops.emplace(cell, xls_share::binding_terms(cell, walker.sigmap));
         std::optional<AreaQuote> quote;
+        std::optional<xls_share::RoutingAreaQuote> routing_quote;
         std::unique_ptr<Plan> best;
+        std::optional<std::pair<Area, Area>> best_liberty;
+        const auto liberty_path = design->scratchpad_get_string("datapath.liberty");
         Area delta = 0;
+        const bool seed_sum = design->scratchpad_get_bool("native_share.sum_binding");
+        std::vector<Cell *> sum_binding;
+        Area binding_delta = 0;
         auto offer = [&](std::unique_ptr<Plan> candidate, native_share::BindingRegion *region) {
             ++proposals;
             if (!circuit.legal(*candidate)) {
                 ++rejected;
                 return;
             }
+            const std::string_view kind(candidate->kind);
+            const bool lift = kind == "lift" || kind == "joint_lift";
+            const bool binding = kind.starts_with("binding");
+            std::optional<AreaQuote::Region> lift_region;
+            if (lift) region = &lift_region;
             if (!quote) quote.emplace(walker, circuit.boundaries);
             Area change = quote->change(*candidate, region);
             log_debug("NATIVE_SHARE quote kind=%s size=%d delta=%.9f\n", candidate->kind,
                       GetSize(candidate->removed), double(change) / xls_share::characterized::scale);
-            if (change < delta) {
-                delta = change;
-                best = std::move(candidate);
+            // Rebuilding the binding around a common sum changes its routing cost.
+            // Seed that search from the best plain binding under the local quote.
+            if (seed_sum && kind == "binding" && change < binding_delta) {
+                binding_delta = change;
+                sum_binding = candidate->removed;
             }
+            if (change >= delta) return;
+            if (binding || lift) {
+                if (!routing_quote) routing_quote.emplace(walker, circuit.boundaries);
+                // A lift can introduce one-constant muxes the local quote folds away.
+                if (routing_quote->increases(*candidate, **region, lift)) return;
+            }
+            std::optional<std::pair<Area, Area>> liberty;
+            if (binding && !liberty_path.empty()) {
+                liberty = routing_quote->liberty_areas(*candidate, **region, liberty_path);
+                if (liberty->second > liberty->first) {
+                    log_liberty_quote(*candidate, *liberty, true);
+                    return;
+                }
+            }
+            best_liberty = liberty;
+            delta = change;
+            best = std::move(candidate);
         };
         if (ops.size() > 1)
             native_share::bindings(ops, proof, offer);
-        std::vector<Cell *> sum_binding;
-        if (best && design->scratchpad_get_bool("native_share.sum_binding"))
-            sum_binding = best->removed;
         if (!ops.empty())
             native_share::lifts(ops, proof, offer);
         if (ops.size() > 1 && design->scratchpad_get_bool("native_share.product_extract"))
             native_share::extract_products(ops, proof, offer);
         if (ops.size() > 1 && design->scratchpad_get_bool("native_share.sum_extract"))
             native_share::extract_sums(ops, proof, offer, sum_binding);
-        if (best && std::string_view(best->kind).starts_with("binding") &&
-            xls_share::routing_area_increases(walker, circuit.boundaries, *best)) {
-            best.reset();
-            delta = 0;
-        }
         if (best) {
+            if (best_liberty) log_liberty_quote(*best, *best_liberty, false);
             log("NATIVE_SHARE accept kind=%s size=%d delta=%.9f\n", best->kind,
                 GetSize(best->removed), double(delta) / xls_share::characterized::scale);
             best->apply(design, module, "NATIVE_SHARE");

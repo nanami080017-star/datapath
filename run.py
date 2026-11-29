@@ -32,60 +32,29 @@ def main():
                         help="MutexShare case numbers (1-5000)")
     parser.add_argument("--name", help="Output directory name under run/")
     parser.add_argument("--flow", choices=("optimized", "baseline"),
-                        help="Combined Yosys and DC map-only (default) or upstream Yosys and ABC amap")
+                        help="Sixth-profile optimization (default) or the stock Yosys and ABC baseline")
+    parser.add_argument("--mapper", choices=("dc", "abc"),
+                        help="Backend for the sixth-profile frontend (default: dc). The stock baseline uses abc.")
     parser.add_argument("--verify-run", metavar="NAME",
                         help="SAT-check selected final netlists in an existing run")
-    parser.add_argument("--verify-timeout", type=int, default=30, metavar="SECONDS",
+    parser.add_argument("--verify-timeout", type=int, metavar="SECONDS",
                         help="Wall-clock limit in seconds per verified case (default: 30; 0 disables it)")
     parser.add_argument("--jobs", type=int, default=10,
                         help="Concurrent cases (synthesis: 1-10, verification: 1-40, default: 10)")
-    parser.add_argument("--sharing-plugin", type=Path,
-                        help="Load an experimental sharing plugin with --flow baseline")
-    parser.add_argument("--sharing-strategy", choices=("outputs", "joint", "combined", "outputs-only", "network-first",
-                                                       "expression-sums", "expression-products", "expression-graph",
-                                                       "coupled", "coupled-expressions"),
-                        help="Experimental candidate search in the multi-output sharing plugin")
-    parser.add_argument("--fallback-plugin", type=Path,
-                        help="Use this sharing plugin for mapping if the experimental search commits no new rewrite")
-    parser.add_argument("--parent-plugin", type=Path,
-                        help="Replay the frozen combined strategy when the expression search adds no rewrite")
     args = parser.parse_args()
     verifying = args.verify_run is not None
     max_jobs = 40 if verifying else 10
     if not 1 <= args.jobs <= max_jobs:
         parser.error(f"--jobs must be between 1 and {max_jobs}")
-    plugin_options = (args.sharing_plugin, args.sharing_strategy, args.fallback_plugin, args.parent_plugin)
     if verifying:
-        if any(value is not None for value in (args.name, args.flow, *plugin_options)):
+        if any(value is not None for value in (args.name, args.flow, args.mapper)):
             parser.error("--verify-run takes an existing run name and verification options")
-        if args.verify_timeout < 0:
+        if args.verify_timeout is not None and args.verify_timeout < 0:
             parser.error("--verify-timeout must be non-negative")
-    elif args.flow != "baseline" and any(value is not None for value in plugin_options):
-        parser.error("experimental sharing options require --flow baseline")
-    if args.parent_plugin:
-        args.parent_plugin = args.parent_plugin.resolve()
-        if not (args.sharing_strategy or "").startswith("expression-") or not args.fallback_plugin or not args.parent_plugin.is_file():
-            parser.error("--parent-plugin requires an expression strategy, --fallback-plugin and an existing parent plugin")
-    if args.fallback_plugin:
-        args.fallback_plugin = args.fallback_plugin.resolve()
-        if not args.sharing_strategy or not args.fallback_plugin.is_file():
-            parser.error("--fallback-plugin requires an existing plugin and --sharing-strategy")
-    if args.sharing_strategy and not args.sharing_plugin:
-        parser.error("--sharing-strategy requires --sharing-plugin")
-    source_sha256 = {}
-    native_share = False
-    if args.sharing_plugin:
-        args.sharing_plugin = args.sharing_plugin.resolve()
-        if not args.sharing_plugin.is_file():
-            parser.error("--sharing-plugin must name an existing plugin")
-        source_manifest = args.sharing_plugin.with_suffix(".so.sources.sha256")
-        if source_manifest.is_file():
-            for line in source_manifest.read_text().splitlines():
-                digest, filename = line.split(maxsplit=1)
-                source_sha256[filename] = digest
-        native_share = "src/native_share/pass.cpp" in source_sha256
-        if native_share and args.sharing_strategy:
-            parser.error("the native Yosys sharing plugin is run with --sharing-plugin alone")
+    elif args.verify_timeout is not None:
+        parser.error("--verify-timeout requires --verify-run")
+    if args.flow == "baseline" and args.mapper == "dc":
+        parser.error("the stock baseline uses ABC; use --flow optimized for DC")
     if any(n < 1 or n > 5000 for n in args.case):
         parser.error("--case must be between 1 and 5000")
     now = datetime.now(timezone(timedelta(hours=8)))
@@ -99,9 +68,6 @@ def main():
     workers = min(args.jobs, len(cases))
     threads = 1 if verifying else THREADS
     groups = physical_cpu_groups(workers, threads)
-    slots = Queue()
-    for cpus in groups:
-        slots.put(cpus)
     output = ROOT / "run" / name
     if args.verify_run is None:
         output.mkdir(parents=True)
@@ -111,17 +77,22 @@ def main():
          "bash", str(ROOT / "tools/env.sh")])
     env = dict(item.split("=", 1) for item in raw_env.decode().rstrip("\0").split("\0"))
     env["YOSYS_MAX_THREADS"] = str(threads)
-    if verifying:
-        return verify_run(cases, output, env, slots, groups, args.verify_timeout, stamp)
-    if args.flow != "baseline":
+    if not verifying and args.flow != "baseline":
         from src.combined_flow import run_combined
 
-        return run_combined(cases, output, env, slots, groups, args.jobs, now)
+        return run_combined(cases, output, env, groups, args.jobs, now, args.mapper or "dc")
+    slots = Queue()
+    for cpus in groups:
+        slots.put(cpus)
+    if verifying:
+        timeout = 30 if args.verify_timeout is None else args.verify_timeout
+        return verify_run(cases, output, env, slots, groups, timeout, stamp)
     inputs = [LIBERTY] + [
         DATASET / "case" / f"case_{n:04d}" / "tc.v" for n in cases]
     repos = ["tools/yosys", "tools/abc", "benchmarks/rtl/MutexShare-Case-Set"]
     manifest = {
         "flow": "upstream Yosys synth -noabc and ABC amap default area-oriented mapping",
+        "mapper": "abc",
         "abc_script": ABC_SCRIPT,
         "created": now.isoformat(),
         "arguments": sys.argv[1:],
@@ -142,54 +113,12 @@ def main():
         "inputs_sha256": {str(p.relative_to(ROOT)):
             hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},
     }
-    if args.sharing_plugin:
-        implementation = (
-            "Yosys RTLIL native sharing, full-output GSCL45nm area estimates"
-            if native_share else "XLS RTLIL adaptation, local characterized-area deltas; one final ABC mapping"
-        )
-        manifest["sharing_plugin"] = {
-            "implementation": implementation,
-            "path": str(args.sharing_plugin),
-            "strategy": args.sharing_strategy,
-            "sha256": hashlib.sha256(args.sharing_plugin.read_bytes()).hexdigest(),
-            "project_commit": subprocess.check_output(
-                ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-            "source_sha256": source_sha256,
-        }
-    if args.sharing_plugin and not native_share and "DATAPATH_XLS_MODELS" in env:
-        models = Path(env["DATAPATH_XLS_MODELS"]).resolve()
-        env["DATAPATH_XLS_MODELS"] = str(models)
-        model_files = ["delay.compiled.textproto", "area.compiled.textproto"]
-        if "src/xls_port/rtlil_bridge.cpp" in source_sha256:
-            manifest["sharing_plugin"]["implementation"] = (
-                "Google XLS upstream C++ passes in Yosys, GSCL45nm estimators"
-            )
-            xls_source = ROOT / "tools/local/xls/main-1743b6a7df/source"
-            manifest["commits"]["xls"] = subprocess.check_output(
-                ["git", "rev-parse", "HEAD"], cwd=xls_source, text=True).strip()
-        else:
-            manifest["sharing_plugin"]["implementation"] = (
-                "Google XLS upstream passes, GSCL45nm estimators"
-            )
-            model_files.append("opt_main_gscl45nm")
-        manifest["xls_models"] = {
-            "path": str(models),
-            "sha256": {name: hashlib.sha256((models / name).read_bytes()).hexdigest()
-                       for name in model_files},
-        }
-    if args.parent_plugin:
-        manifest["parent_plugin"] = {"path": str(args.parent_plugin),
-                                     "sha256": hashlib.sha256(args.parent_plugin.read_bytes()).hexdigest()}
-    if args.fallback_plugin:
-        manifest["fallback_plugin"] = {"path": str(args.fallback_plugin),
-                                       "sha256": hashlib.sha256(args.fallback_plugin.read_bytes()).hexdigest()}
     (output / "run.json").write_text(json.dumps(manifest, indent=2) + "\n")
     with (output / "results.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=["case", "CombArea", "elapsed_s"])
         writer.writeheader()
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(run_case, number, output, env, slots, args.sharing_plugin,
-                                       args.sharing_strategy, args.fallback_plugin, args.parent_plugin)
+            futures = [executor.submit(run_baseline_case, number, output, env, slots)
                        for number in cases]
             for future in as_completed(futures):
                 result = future.result()
@@ -404,63 +333,28 @@ def verify_yosys_sat(miter, folder, affinity, env, deadline):
     raise RuntimeError(f"No SAT result in {log}")
 
 
-def run_case(number, output, env, slots, plugin, strategy=None, fallback=None, parent=None):
+def abc_mapping_script():
+    return (f'abc -exe "{ABC}" -liberty "{LIBERTY}" -script "+{ABC_SCRIPT}"\n'
+            'clean\nwrite_verilog netlist.v\n'
+            f'tee -o area.json stat -json -liberty "{LIBERTY}"\n')
+
+
+def run_baseline_case(number, output, env, slots):
     case = f"case_{number:04d}"
     folder = output / case
     folder.mkdir()
     rtl = DATASET / "case" / case / "tc.v"
     script = folder / "flow.ys"
-    select_strategy = f"scratchpad -set datapath.share.strategy {strategy}\n" if strategy else ""
-    frontend = f'read_verilog "{rtl}"\nsynth -top tc -noabc\n'
-    mapping = (f'abc -exe "{ABC}" -liberty "{LIBERTY}" -script "+{ABC_SCRIPT}"\n'
-               'clean\nwrite_verilog netlist.v\n'
-               f'tee -o area.json stat -json -liberty "{LIBERTY}"\n')
-    script.write_text(select_strategy + frontend + mapping)
+    script.write_text(f'read_verilog "{rtl}"\nsynth -top tc -noabc\n' + abc_mapping_script())
     cpus = slots.get()
-    base = ["taskset", "--cpu-list", ",".join(map(str, cpus)), str(YOSYS)]
-    commands = []
-
-    def execute(arguments, log_name):
-        command = base + arguments
-        commands.append(command)
-        with (folder / log_name).open("w") as log:
-            subprocess.run(command, cwd=folder, env=env, stdout=log,
-                           stderr=subprocess.STDOUT, check=True)
-
-    start = time.monotonic()
     try:
-        if fallback:
-            decision = ROOT / "src/current/map_on_commit.tcl"
-            gate = f'tcl {os.path.relpath(decision, folder)}\n'
-            stages = [(plugin, select_strategy, "search")]
-            if parent:
-                stages.append((parent, "scratchpad -set datapath.share.strategy combined\n", "parent"))
-            for binary, select_mode, stage in stages:
-                search = folder / (stage + ".ys")
-                search.write_text(select_mode + frontend + gate + mapping)
-                execute(["-m", str(binary), "-s", str(search)], stage + ".log")
-                flag = folder / "decision.tsv"
-                record = flag.read_bytes()
-                if stage == "search":
-                    first_decision = record
-                else:
-                    (folder / "parent_decision.tsv").write_bytes(record)
-                if int(record.split()[0]):
-                    (folder / (stage + ".log")).rename(folder / "yosys.log")
-                    break
-            else:
-                replay = folder / "replay.ys"
-                replay.write_text(frontend + mapping)
-                execute(["-m", str(fallback), "-s", str(replay)], "yosys.log")
-            if parent:
-                (folder / "decision.tsv").write_bytes(first_decision)
-        else:
-            load_plugin = ["-m", str(plugin)] if plugin else []
-            execute(load_plugin + ["-s", str(script)], "yosys.log")
+        command = ["taskset", "--cpu-list", ",".join(map(str, cpus)), str(YOSYS), "-s", str(script)]
+        start = time.monotonic()
+        with (folder / "yosys.log").open("w") as log:
+            subprocess.run(command, cwd=folder, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
         end = time.monotonic()
         (folder / "execution.json").write_text(json.dumps({
-            "command": commands[-1], "commands": commands, "physical_cpus": cpus,
-            "YOSYS_MAX_THREADS": THREADS,
+            "command": command, "commands": [command], "physical_cpus": cpus, "YOSYS_MAX_THREADS": THREADS,
             "started_monotonic_s": start, "finished_monotonic_s": end,
         }, indent=2) + "\n")
         area = json.loads((folder / "area.json").read_text())["design"]

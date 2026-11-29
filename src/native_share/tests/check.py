@@ -13,6 +13,7 @@ TESTS = (
     ("multiply_control", FIXTURES, "$add", 2, 1, 8),
     ("small_sum", FIXTURES, "$add", 2, 1, 5),
     ("identity_arm", FIXTURES, "$add", 1, 1, 5),
+    ("asymmetric_lift", FIXTURES, "$mux", 1, 1, 4),
     ("cross_signed", FIXTURES, "$mul", 2, 1, 13),
     ("joint_lift_only", FIXTURES, "$mul", 3, 2, 12),
     ("third_branch", FIXTURES, "$mul", 3, 1, 10),
@@ -31,6 +32,7 @@ def run_test(test, plugin, output):
     folder.mkdir()
     setup = {
         "parallel_select": "select -assert-count 1 t:$pmux",
+        "asymmetric_lift": "alumacc\nselect -assert-count 1 t:$macc_v2",
         "multiply_control": "alumacc t:$mul\nselect -assert-count 2 t:$macc_v2",
     }.get(top, "")
     (folder / "check.ys").write_text(f"""read_verilog "{source}"
@@ -82,9 +84,8 @@ sat -verify -set-def-inputs -prove trigger 0
     elif old != before or (new >= before if after is None else new != after):
         status = "operator_count"
     elif top == "identity_arm" and not re.search(
-            r"NATIVE_SHARE module=\S+ proposals=[1-9]\d*\b",
-            (folder / "yosys.log").read_text()):
-        status = "no_proposal"
+            r"^NATIVE_SHARE accept kind=lift\b", (folder / "yosys.log").read_text(), re.M):
+        status = "no_lift"
     else:
         status = "pass"
     target = after if after is not None else f"<{before}"
