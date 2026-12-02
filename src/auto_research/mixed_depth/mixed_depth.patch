@@ -1,0 +1,316 @@
+--- word_rewrite.cpp
++++ mixed_depth/word_rewrite.cpp
+@@ -9,6 +9,9 @@
+ #include <map>
+ #include <optional>
+ #include <tuple>
++#include <set>
++#include <numeric>
++#line 12 "word_rewrite.cpp"
+ 
+ USING_YOSYS_NAMESPACE
+ PRIVATE_NAMESPACE_BEGIN
+@@ -594,7 +597,7 @@
+ }
+ 
+ using Choice = std::vector<std::optional<int>>;
+-enum RewriteKind { Mux2f, Mux3f, Mux4f, Tree16, Tree8, OtherTree, RewriteKindCount };
++enum RewriteKind { Mux2f, Mux3f, Mux4f, Tree16, Tree8, OtherTree, MixedDepth, RewriteKindCount };
+ using RewriteCounts = std::array<int, RewriteKindCount>;
+ 
+ struct Netlist {
+@@ -615,8 +618,10 @@
+ 	dict<Cell *, int> ids;
+ 	dict<Cell *, std::array<int, 3>> packed;
+ 	std::vector<int> sinks;
++	std::vector<std::pair<int, Region>> regions;
+ 	std::vector<std::vector<int>> new_deps;
+-	std::map<std::pair<bool, int>, std::map<int, int>> seeds;
++	std::map<std::pair<int, int>, std::map<int, int>> seeds;
++	int mixed_regions = 0, mixed_rows = 0, mixed_offers = 0, mixed_direct = 0;
+ 
+ 	Netlist(Graph &graph, Prices &prices) : graph(graph), words{graph, prices, {}, {}}
+ 	{
+@@ -722,10 +727,13 @@
+ 		return false;
+ 	}
+ 
+-	void offer(int old, int option, RewriteKind kind)
+-	{
+-		if (originals[old].variant_kinds.emplace(option, kind).second)
+-			originals[old].variants.push_back(option);
++	bool offer(int old, int option, RewriteKind kind)
++	{
++		auto &original = originals[old];
++		if (!original.variant_kinds.emplace(option, kind).second)
++			return false;
++		original.variants.push_back(option);
++		return true;
+ 	}
+ 
+ 	void generate()
+@@ -807,31 +815,62 @@
+ 					seeds[{true, original}].emplace(id, seed);
+ 				}
+ 			}
+-		}
++			region.visited.clear();
++			regions.emplace_back(id, std::move(region));
++		}
++		update_new_deps();
++	}
++
++	void update_new_deps()
++	{
++		const int first = GetSize(new_deps);
+ 		new_deps.resize(words.nodes.size());
+-		for (int i = 0; i < GetSize(words.nodes); ++i)
++		for (int i = first; i < GetSize(words.nodes); ++i)
+ 			if (words.nodes[i].type.empty())
+ 				new_deps[i] = deps(words.nodes[i].bits);
+ 	}
+ 
+-	struct Work {
++	void mixed_seed(int root, int option)
++	{
++		// Identical typed subtrees (including lane predicates) can be
++		// shared between distinct observations after simultaneous moves.
++		pool<int> seen;
++		std::vector<int> pending{option};
++		while (!pending.empty()) {
++			int id = pending.back();
++			pending.pop_back();
++			if (!seen.insert(id).second)
++				continue;
++			auto &node = words.nodes[id];
++			if (node.type == ID($mul))
++				seeds[{3, id}].emplace(root, option);
++			pending.insert(pending.end(), node.inputs.begin(), node.inputs.end());
++		}
++	}
++
++	void generate_mixed();
++
++	struct {
++		std::vector<bool> original, added, new_readers;
++		std::vector<int> retained_products, todo;
++	} live;
++
++	Quote measure(const Choice &choice)
++	{
+ 		Quote quote;
+-		std::vector<bool> original, added;
+-	};
+-
+-	Work measure(const Choice &choice) const
+-	{
+-		Work result{{}, std::vector<bool>(originals.size()), std::vector<bool>(words.nodes.size())};
+-		std::vector<bool> new_readers(originals.size());
+-		std::vector<int> retained_products;
+-		std::vector<int> todo = sinks;
++		auto &[original, added, new_readers, retained_products, todo] = live;
++		original.assign(originals.size(), false);
++		added.assign(words.nodes.size(), false);
++		new_readers.assign(originals.size(), false);
++		retained_products.clear();
++		todo = sinks;
+ 		while (!todo.empty()) {
+ 			int id = todo.back();
+ 			todo.pop_back();
+ 			if (id >= 0) {
+-				if (result.original[id])
++				if (original[id])
+ 					continue;
+-				result.original[id] = true;
++				original[id] = true;
+ 				if (choice[id]) {
+ 					todo.push_back(~*choice[id]);
+ 				} else {
+@@ -839,21 +878,21 @@
+ 					if (node.fused_quote)
+ 						retained_products.push_back(id);
+ 					else
+-						result.quote += node.quote;
++						quote += node.quote;
+ 					todo.insert(todo.end(), node.deps.begin(), node.deps.end());
+ 				}
+ 			} else {
+ 				id = ~id;
+-				if (result.added[id])
++				if (added[id])
+ 					continue;
+-				result.added[id] = true;
++				added[id] = true;
+ 				const auto &node = words.nodes[id];
+-				result.quote += node.quote;
++				quote += node.quote;
+ 				for (int input : node.inputs)
+ 					todo.push_back(~input);
+-				for (int original : new_deps[id]) {
+-					new_readers[original] = true;
+-					todo.push_back(original);
++				for (int dependency : new_deps[id]) {
++					new_readers[dependency] = true;
++					todo.push_back(dependency);
+ 				}
+ 			}
+ 		}
+@@ -861,11 +900,11 @@
+ 			const auto &old = originals[id];
+ 			const auto &blockers = *old.fusion_blockers;
+ 			bool fused = !new_readers[id] && std::none_of(blockers.begin(), blockers.end(), [&](int reader) {
+-				return result.original[reader] && !choice[reader];
++				return original[reader] && !choice[reader];
+ 			});
+-			result.quote += fused ? *old.fused_quote : old.quote;
+-		}
+-		return result;
++			quote += fused ? *old.fused_quote : old.quote;
++		}
++		return quote;
+ 	}
+ 
+ 	static bool improves(const Quote &trial, const Quote &base)
+@@ -877,12 +916,14 @@
+ 		        (trial.wide >= base.wide && trial.wide + trial.narrow >= base.wide + base.narrow));
+ 	}
+ 
+-	Choice select() const
+-	{
+-		Choice best(originals.size());
+-		Quote baseline = measure(best).quote;
+-		auto improve = [&](Choice choice) {
+-			Quote current = measure(choice).quote;
++	struct Selected {
++		Choice choice;
++		Quote quote;
++	};
++
++	void select(Selected &best)
++	{
++		auto improve = [&](Choice choice, Quote current) {
+ 			bool changed;
+ 			do {
+ 				changed = false;
+@@ -895,7 +936,7 @@
+ 						if (option == old)
+ 							return;
+ 						choice[i] = option;
+-						Quote quote = measure(choice).quote;
++						Quote quote = measure(choice);
+ 						if (improves(quote, current)) {
+ 							current = quote;
+ 							next = option;
+@@ -908,32 +949,25 @@
+ 					changed |= old != next;
+ 				}
+ 			} while (changed);
+-			return std::make_pair(current, std::move(choice));
++			if (improves(current, best.quote))
++				best = {std::move(choice), current};
+ 		};
+ 
+-		auto [cost, selected] = improve(best);
+-		if (improves(cost, baseline)) {
+-			best = std::move(selected);
+-			baseline = cost;
+-		}
++		improve(best.choice, best.quote);
+ 		for (const auto &[key, owners] : seeds) {
+ 			if (owners.size() < 2)
+ 				continue;
+-			auto seed = best;
++			auto seed = best.choice;
+ 			for (const auto &[owner, option] : owners)
+ 				seed[owner] = option;
+-			auto [cost, selected] = improve(std::move(seed));
+-			if (improves(cost, baseline)) {
+-				best = std::move(selected);
+-				baseline = cost;
+-			}
+-		}
+-		return best;
++			const auto quote = measure(seed);
++			improve(std::move(seed), quote);
++		}
+ 	}
+ 
+ 	RewriteCounts apply(const Choice &choice)
+ 	{
+-		auto live = measure(choice);
++		const auto quote = measure(choice);
+ 		RewriteCounts counts{};
+ 		std::vector<SigSpec> emitted(words.nodes.size());
+ 		std::vector<std::pair<Cell *, SigSpec>> replacements;
+@@ -962,13 +996,16 @@
+ 		log("SIXTH_WORD_CHOICES module=%s regions=%d replacements=%d area=%.6f "
+ 		    "products=%d wide=%d narrow=%d mux2f=%d mux3f=%d mux4f=%d "
+ 		    "tree16=%d tree8=%d trees_other=%d\n",
+-		    log_id(module), counts[Mux2f] + counts[Mux3f] + counts[Mux4f], GetSize(replacements),
+-		    double(live.quote.area) / scale, live.quote.products, live.quote.wide, live.quote.narrow,
++		    log_id(module), counts[Mux2f] + counts[Mux3f] + counts[Mux4f] + counts[MixedDepth], GetSize(replacements),
++		    double(quote.area) / scale, quote.products, quote.wide, quote.narrow,
+ 		    counts[Mux2f], counts[Mux3f], counts[Mux4f], counts[Tree16], counts[Tree8], counts[OtherTree]);
+ 		return counts;
+ 	}
+ };
+ 
++#include "mixed_depth.inc"
++
++#line 1097 "word_rewrite.cpp"
+ static bool unobserved(Graph &graph, const SigSpec &bits)
+ {
+ 	for (SigBit bit : bits)
+@@ -1036,14 +1073,14 @@
+ }
+ 
+ struct SixthWordRewritePass : Pass {
+-	SixthWordRewritePass() : Pass("sixth_word_rewrite", "select product and output addition implementations") {}
++	SixthWordRewritePass() : Pass("mixed_depth", "share different-depth products selected in one word region") {}
+ 
+ 	void help() override
+ 	{
+-		log("\n    sixth_word_rewrite [-array16|-booth4]\n");
++		log("\n    mixed_depth [-array16|-booth4]\n");
+ 		log("Choose among existing products, paired trees and shared operand lanes in tc.\n");
+ 		log("Run after proc and before wreduce/alumacc. The option names the narrow lowering.\n");
+-		log("\n    sixth_word_rewrite -ripple\n");
++		log("\n    mixed_depth -ripple\n");
+ 		log("Lower isolated direct output additions after the word-level sharing passes.\n\n");
+ 	}
+ 
+@@ -1058,7 +1095,7 @@
+ 			else if (args[1] == "-booth4")
+ 				narrow = Narrow::Radix4;
+ 			else if (!ripple)
+-				log_cmd_error("Unknown sixth_word_rewrite option %s.\n", args[1].c_str());
++				log_cmd_error("Unknown mixed_depth option %s.\n", args[1].c_str());
+ 		}
+ 		extra_args(args, args.size() > 1 ? 2 : 1, design);
+ 		RewriteCounts counts{};
+@@ -1073,7 +1110,24 @@
+ 			} else {
+ 				Netlist netlist(graph, prices);
+ 				netlist.generate();
+-				counts = netlist.apply(netlist.select());
++				Netlist::Selected selected{Choice(netlist.originals.size()), {}};
++				selected.quote = netlist.measure(selected.choice);
++				netlist.select(selected);
++				const auto before = selected.quote;
++				netlist.generate_mixed();
++				// Candidates only append interned words and dependencies.
++				// The first selection's live graph still has the same quote.
++				if (netlist.mixed_offers)
++					netlist.select(selected);
++				const auto &after = selected.quote;
++				counts = netlist.apply(selected.choice);
++				log("MIXED_DEPTH module=%s regions=%d leaves=%d candidates=%d paid_bypass_candidates=%d "
++				    "commits=%d quoted_before=%lld quoted_after=%lld products_before=%d products_after=%d "
++				    "wide_before=%d wide_after=%d narrow_before=%d narrow_after=%d\n",
++				    log_id(module), netlist.mixed_regions, netlist.mixed_rows, netlist.mixed_offers,
++				    netlist.mixed_direct, counts[MixedDepth], static_cast<long long>(before.area),
++				    static_cast<long long>(after.area), before.products, after.products,
++				    before.wide, after.wide, before.narrow, after.narrow);
+ 			}
+ 		}
+ 		double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

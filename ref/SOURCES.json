@@ -370,6 +370,67 @@
       "sha256": "4d450b5ad020a0e066bcf6702b779f6017276fe093b42bfc622c3ad1e880ef27",
       "retrieved_utc": "2026-11-03T09:46:53.750068+00:00",
       "doi": "10.1145/3808299"
+    },
+    {
+      "name": "calvino2023.pdf",
+      "title": "Technology Mapping Using Multi-output Library Cells",
+      "url": "https://si2.epfl.ch/demichel/publications/archive/2023/ICCAD23A.pdf",
+      "status": "downloaded",
+      "path": "ref/papers/area_estimation/calvino2023.pdf",
+      "bytes": 284273,
+      "sha256": "96f12c675254a46f88ddf56eaaa98db1af7331e14789a57b75bb04bc3ed10db5",
+      "retrieved_utc": "2026-11-29T02:19:05.856921+00:00"
+    },
+    {
+      "name": "benini1998.pdf",
+      "title": "Iterative Remapping for Logic Circuits",
+      "url": "https://si2.epfl.ch/demichel/publications/archive/1998/CADICSvol17iss10Oct98pg948.pdf",
+      "status": "downloaded",
+      "path": "ref/papers/area_estimation/benini1998.pdf",
+      "bytes": 440925,
+      "sha256": "68437a37f9204a126e1115aa8a09afbbb6124e5fc16e8ea3f69745378f4e624d",
+      "retrieved_utc": "2026-11-29T02:19:12.033888+00:00"
+    },
+    {
+      "name": "mishchenko2005.pdf",
+      "title": "An Integrated Technology Mapping Environment",
+      "url": "https://people.eecs.berkeley.edu/~alanmi/publications/2005/iwls05_env.pdf",
+      "status": "downloaded",
+      "path": "ref/papers/area_estimation/mishchenko2005.pdf",
+      "bytes": 88418,
+      "sha256": "2eed5b890617ca1f12c531712e82b0a7dd694fec983622b0e834ad0b435dcf7e",
+      "retrieved_utc": "2026-11-29T02:19:07.581112+00:00"
+    },
+    {
+      "name": "costamagna2024.pdf",
+      "title": "Post-Mapping Resubstitution For Area-Oriented Optimization",
+      "url": "https://people.eecs.berkeley.edu/~alanmi/publications/2024/iwls24_resyn_sc.pdf",
+      "status": "downloaded",
+      "path": "ref/papers/area_estimation/costamagna2024.pdf",
+      "bytes": 860508,
+      "sha256": "53aa8296390bb7dd81a55de82c32336bc93d6c93dee453e79828539bd7eeee69",
+      "retrieved_utc": "2026-11-29T02:19:08.808442+00:00"
+    },
+    {
+      "name": "masterrtl2023.pdf",
+      "title": "MasterRTL: A Pre-Synthesis PPA Estimation Framework for Any RTL Design",
+      "url": "https://arxiv.org/pdf/2311.08441",
+      "status": "downloaded",
+      "path": "ref/papers/area_estimation/masterrtl2023.pdf",
+      "bytes": 1345594,
+      "sha256": "3b121b5fc61ad91cdf2513ed89ea9932eda569b7775cb6a9a81ac72e2bf620dc",
+      "retrieved_utc": "2026-11-29T02:19:14.793111+00:00"
+    },
+    {
+      "name": "buyuksahin2002.pdf",
+      "title": "High-Level Area Estimation",
+      "url": "https://www.cecs.uci.edu/~papers/compendium94-03/papers/2002/islped02/pdffiles/p4_4.pdf",
+      "status": "downloaded",
+      "path": "ref/papers/area_estimation/buyuksahin2002.pdf",
+      "bytes": 132946,
+      "sha256": "7a4811fcbe5989df3d9e8373e3e5899cc4ce0de76633254492a4bae266caecbe",
+      "retrieved_utc": "2026-11-29T02:23:53.334598+00:00",
+      "transport": "ISLPED proceedings from the University of California, Irvine, streamed to bm6 over authenticated SSH"
     }
   ],
   "repositories": [

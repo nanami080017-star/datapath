@@ -5,14 +5,21 @@
 
 namespace native_share {
 
-using BindingRegion = std::optional<xls_share::AreaQuote::Region>;
-using Offer = std::function<void(std::unique_ptr<Plan>, BindingRegion *)>;
+// True when the plan is legal on the current circuit. Price is a separate decision.
+using Offer = std::function<bool(std::unique_ptr<Plan>)>;
+using Downstream = std::function<const Yosys::pool<Yosys::Cell *> &(Yosys::Cell *)>;
 
-void bindings(const xls_share::Operators &, xls_share::Visibility &, const Offer &);
+struct BindingSeed {
+    std::vector<Yosys::Cell *> cells;
+    std::vector<int> routing;
+};
+
+void bindings(const xls_share::Operators &, xls_share::Visibility &, const Downstream &,
+              const Offer &, std::vector<BindingSeed> *);
 void lifts(const xls_share::Operators &, xls_share::Visibility &, const Offer &);
 void extract_products(const xls_share::Operators &, xls_share::Visibility &, const Offer &);
 void extract_sums(const xls_share::Operators &, xls_share::Visibility &, const Offer &,
-                  const std::vector<Yosys::Cell *> &binding);
+                  const std::vector<BindingSeed> &bindings);
 
 inline bool defined_operands(Yosys::Cell *cell, xls_share::Visibility &proof)
 {
@@ -30,6 +37,8 @@ constexpr int source_limit = 20;
 
 using OperandRoute = std::function<Word(const std::vector<Yosys::SigSpec> &)>;
 Word select_words(Plan &, const std::vector<Yosys::SigSpec> &, const Word &);
+Word select_words(Plan &, const std::vector<Word> &, const Word &);
+PlanBit emit_resource_guard(Plan &, const xls_share::Visibility &, Yosys::dict<int, PlanBit> &, int);
 Word emit_resource_guards(Plan &, const xls_share::Visibility &, const std::vector<int> &);
 
 struct Binding {

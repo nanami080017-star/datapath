@@ -2,6 +2,9 @@
 #include "kernel/modtools.h"
 #include "kernel/qcsat.h"
 #include "booth_kernels.h"
+#include "compressor_endpoints.h"
+#include "product_arithmetic/dadda_plan.h"
+#include "product_arithmetic/product_shape.h"
 
 #include <array>
 #include <chrono>
@@ -12,7 +15,7 @@
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
-constexpr int width = 64;
+constexpr int width = product_arithmetic::wide_booth_result_width;
 constexpr std::array<int, 5> targets{9, 6, 4, 3, 2};
 enum Form { Signed32, Unsigned32, Signed33 };
 
@@ -25,11 +28,8 @@ constexpr std::array<BoothSpec, 3> booth{{
 	{"s32", s32, "\\booth32"}, {"u32", u32, "\\booth32"}, {"s33", s33, "\\booth33"}
 }};
 
-struct CounterPlan {
-	int full, half, spare;
-};
 using Columns = std::array<std::vector<SigBit>, width>;
-using Schedule = std::array<std::array<CounterPlan, width>, targets.size()>;
+using Schedule = std::array<std::array<dadda::CounterPlan, width>, targets.size()>;
 
 Schedule plan_counters(const Columns &columns)
 {
@@ -41,11 +41,7 @@ Schedule plan_counters(const Columns &columns)
 	for (int stage = 0; stage < GetSize(targets); ++stage) {
 		int incoming = 0;
 		for (int col = 0; col < width; ++col) {
-			int height = heights[col];
-			int excess = std::max(0, height + incoming - targets[stage]);
-			int full = excess / 2, half = excess % 2;
-			int spare = height - 3 * full - 2 * half;
-			log_assert(spare >= 0);
+			auto [full, half, spare] = dadda::plan_column(heights[col], incoming, targets[stage]);
 			schedule[stage][col] = {full, half, spare};
 			heights[col] = spare + incoming + full + half;
 			incoming = full + half;
@@ -83,22 +79,30 @@ std::array<std::optional<LiteralRoute>, width> route_literals(const Columns &col
 	return routes;
 }
 
-void observe_arithmetic(Module *module)
+std::vector<dadda::Endpoints> observe_arithmetic(Module *module)
 {
 	// Keep the same arithmetic outputs and observation cuts during techmap/opt.
 	// Only the actual product cone is copied into the caller.
+	const std::array<IdString, dadda::PIN_COUNT> pins{ID::A, ID::B, ID::C, ID::Y, ID::X};
+	std::vector<dadda::Endpoints> compressors;
 	int index = 0;
 	for (auto cell : module->cells()) {
 		if (!cell->type.in(ID($fa), ID($alu)))
 			continue;
+		dadda::Endpoints endpoints;
 		for (const auto &port : cell->connections()) {
 			auto name = stringf("\\proof_%03d_%s", index, log_id(port.first));
 			auto wire = module->addWire(name, GetSize(port.second));
 			wire->set_bool_attribute(ID::keep);
 			module->connect(wire, port.second);
+			if (cell->type == ID($fa))
+				endpoints[std::find(pins.begin(), pins.end(), port.first) - pins.begin()] = SigBit(wire);
 		}
+		if (cell->type == ID($fa))
+			compressors.push_back(endpoints);
 		++index;
 	}
+	return compressors;
 }
 
 void replace_accumulator(Module *module)
@@ -196,39 +200,22 @@ void replace_accumulator(Module *module)
 	cpa->setPort(ID::CO, module->addWire(ID(dadda_cpa_co), width));
 }
 
-bool value(const Cell *cell, IdString param, int expected)
+using product_arithmetic::ProductShape;
+
+std::optional<Form> product_form(const ProductShape &shape, bool include_narrow)
 {
-	const auto found = cell->parameters.find(param);
-	return found != cell->parameters.end() && found->second == Const(expected, GetSize(found->second))
-		&& found->second.as_int(false) == expected;
+	if (include_narrow && shape.is_narrow() && shape.a_signed == shape.b_signed)
+		return shape.is_signed() ? Signed32 : Unsigned32;
+	if (!shape.is_wide_booth())
+		return std::nullopt;
+	return shape.a_width == 33 ? Signed33 : shape.is_signed() ? Signed32 : Unsigned32;
 }
 
-std::optional<Form> product_form(Cell *cell)
-{
-	if (!cell->type.in(ID($mul), ID($macc_v2)) || cell->get_bool_attribute(ID::keep))
-		return std::nullopt;
-	const bool macc = cell->type == ID($macc_v2);
-	if (GetSize(cell->connections()) != (macc ? 4 : 3) || !cell->hasPort(ID::A) ||
-	    !cell->hasPort(ID::B) || !cell->hasPort(ID::Y) ||
-	    !cell->input(ID::A) || !cell->input(ID::B) || !cell->output(ID::Y))
-		return std::nullopt;
-	const int a = GetSize(cell->getPort(ID::A)), b = GetSize(cell->getPort(ID::B));
-	const bool sign = value(cell, ID::A_SIGNED, 1) && value(cell, ID::B_SIGNED, 1);
-	if ((!sign && !(value(cell, ID::A_SIGNED, 0) && value(cell, ID::B_SIGNED, 0))) ||
-	    a != b || !(a == 32 || (a == 33 && sign)) || GetSize(cell->getPort(ID::Y)) != width ||
-	    !value(cell, ID::Y_WIDTH, width))
-		return std::nullopt;
-	if (macc) {
-		if (!cell->hasPort(ID::C) || !cell->input(ID::C) || !cell->getPort(ID::C).empty() ||
-		    !value(cell, ID::NPRODUCTS, 1) || !value(cell, ID::NADDENDS, 0) ||
-		    !value(cell, ID::PRODUCT_NEGATED, 0) ||
-		    !value(cell, ID::A_WIDTHS, a) || !value(cell, ID::B_WIDTHS, b))
-			return std::nullopt;
-	} else if (!value(cell, ID::A_WIDTH, a) || !value(cell, ID::B_WIDTH, b)) {
-		return std::nullopt;
-	}
-	return a == 33 ? Signed33 : sign ? Signed32 : Unsigned32;
-}
+struct Product {
+	Cell *cell;
+	ProductShape shape;
+	Form form;
+};
 
 bool sole_output(const ModWalker &graph, Cell *cell, IdString pin, SigSpec bits)
 {
@@ -385,22 +372,33 @@ pool<SigBit> defined_bits(ModWalker &graph)
 	return known;
 }
 
+bool compressor_in_cone(const dadda::Endpoints &endpoints, const pool<SigBit> &bits)
+{
+	// Optimization can preserve a result as an alias while dropping an
+	// original input. Only carry records whose full cut can be bound.
+	return endpoints[dadda::SUM].wire && endpoints[dadda::CARRY].wire &&
+	       std::all_of(endpoints.begin(), endpoints.end(), [&](SigBit bit) { return !bit.wire || bits.count(bit); });
+}
+
 struct Kernel {
 	Design design;
 	Module *module;
 	std::array<SigSpec, 3> ports;
 	std::vector<Cell *> cells;
 	std::vector<SigBit> internal;
+	std::vector<dadda::Endpoints> compressors;
+	pool<Cell *> low_cells;
+	pool<SigBit> low_bits;
 	SigMap aliases;
 
-	explicit Kernel(Form form)
+	explicit Kernel(Form form, bool include_narrow)
 	{
 		auto spec = booth[form];
 		std::istringstream source(spec.word);
 		Frontend::frontend_call(&design, &source, "booth.il", "rtlil");
 		module = design.module(spec.module);
 		replace_accumulator(module);
-		observe_arithmetic(module);
+		compressors = observe_arithmetic(module);
 		Pass::call(&design, "techmap; opt; check -assert");
 
 		ModWalker graph(&design, module);
@@ -409,8 +407,20 @@ struct Kernel {
 		pool<SigBit> roots;
 		for (auto bit : ports[2])
 			roots.insert(bit);
+		if (include_narrow && form != Signed33) {
+			pool<SigBit> low_roots;
+			for (auto bit : ports[2].extract(0, product_arithmetic::width))
+				low_roots.insert(bit);
+			low_bits = output_cone(graph, low_roots, low_cells);
+		}
 		pool<Cell *> live;
-		output_cone(graph, roots, live);
+		const auto live_bits = output_cone(graph, roots, live);
+		for (auto &compressor : compressors)
+			for (auto &bit : compressor)
+				bit = aliases(bit);
+		compressors.erase(std::remove_if(compressors.begin(), compressors.end(), [&](const dadda::Endpoints &ends) {
+			return !compressor_in_cone(ends, live_bits);
+		}), compressors.end());
 		cells.assign(live.begin(), live.end());
 		std::sort(cells.begin(), cells.end(), [](Cell *a, Cell *b) { return a->name.str() < b->name.str(); });
 		for (auto cell : cells) {
@@ -425,30 +435,46 @@ struct Kernel {
 		log_assert(roots.empty());
 	}
 
-	void insert(Module *target, Cell *product, int index) const
+	void insert(Module *target, const Product &product, int index, std::vector<dadda::Endpoints> &endpoints) const
 	{
 		auto bank = stringf("$booth_dadda$%d$", index);
 		auto wire = target->addWire(target->uniquify(bank), GetSize(internal));
 		dict<SigBit, SigBit> binding;
-		std::array<IdString, 3> pins{ID::A, ID::B, ID::Y};
+		const std::array<IdString, 2> pins{ID::A, ID::B};
 		for (int pin = 0; pin < GetSize(pins); ++pin) {
-			const auto &port = product->getPort(pins[pin]);
+			auto port = product.cell->getPort(pins[pin]);
+			port.extend_u0(GetSize(ports[pin]), product.shape.is_signed());
 			for (int i = 0; i < GetSize(port); ++i)
 				binding[ports[pin][i]] = port[i];
 		}
+		const auto &result = product.cell->getPort(ID::Y);
+		for (int i = 0; i < GetSize(result); ++i)
+			binding[ports[2][i]] = result[i];
 		for (int i = 0; i < GetSize(internal); ++i)
 			binding[internal[i]] = SigBit(wire, i);
+		auto bound_bit = [&](SigBit bit) { return bit.wire ? binding.at(bit) : bit; };
+
+		const bool narrow = product.shape.is_narrow();
 		for (int i = 0; i < GetSize(cells); ++i) {
 			auto source = cells[i];
+			if (narrow && !low_cells.count(source))
+				continue;
 			auto cell = target->addCell(target->uniquify(bank + std::to_string(i)), source->type);
 			for (const auto &port : source->connections()) {
 				SigSpec bound;
 				for (auto bit : aliases(port.second))
-					bound.append(bit.wire ? binding.at(bit) : bit);
+					bound.append(bound_bit(bit));
 				cell->setPort(port.first, bound);
 			}
 		}
-		target->remove(product);
+		for (auto compressor : compressors) {
+			if (narrow && !compressor_in_cone(compressor, low_bits))
+				continue;
+			for (auto &bit : compressor)
+				bit = bound_bit(bit);
+			endpoints.push_back(compressor);
+		}
+		target->remove(product.cell);
 	}
 };
 
@@ -457,10 +483,11 @@ struct BoothDaddaPass : Pass {
 
 	void help() override
 	{
-		log("\n    booth_dadda [selection]\n\n");
+		log("\n    booth_dadda [-narrow] [selection]\n\n");
 		log("Replace selected, live pure products whose operands are provably binary\n");
 		log("for binary module inputs. The limit is the 64-bit output modulo 2^64.\n");
 		log("The default covers signed 32x32, unsigned 32x32 and signed 33x33.\n");
+		log("-narrow also lowers 16x16 products to the low 32 bits of the 32x32 kernel.\n");
 		log("Run on a procedural-free word-level design before techmap.\n\n");
 	}
 
@@ -468,45 +495,52 @@ struct BoothDaddaPass : Pass {
 	{
 		auto start = std::chrono::steady_clock::now();
 		log_header(design, "Executing BOOTH_DADDA pass.\n");
-		// Per-form and kernel-dump switches stay in the archived Booth experiment.
-		extra_args(args, 1, design);
+		const bool include_narrow = args.size() > 1 && args[1] == "-narrow";
+		extra_args(args, include_narrow ? 2 : 1, design);
 
 		std::array<std::unique_ptr<Kernel>, booth.size()> kernels;
 		int replaced = 0;
 		for (auto module : design->selected_modules()) {
 			if (module->has_processes() || module->has_memories())
 				continue;
-			std::vector<std::pair<Cell *, Form>> candidates;
-			for (auto cell : module->selected_cells())
-				if (auto form = product_form(cell); form)
-					candidates.emplace_back(cell, *form);
+			std::vector<Product> candidates;
+			for (auto cell : module->selected_cells()) {
+				auto shape = product_arithmetic::standalone_product(cell);
+				if (shape)
+					if (auto form = product_form(*shape, include_narrow))
+						candidates.push_back({cell, *shape, *form});
+			}
 			if (candidates.empty())
 				continue;
-			std::sort(candidates.begin(), candidates.end(), [](auto a, auto b) {
-				return a.first->name.str() < b.first->name.str();
+			std::sort(candidates.begin(), candidates.end(), [](const Product &a, const Product &b) {
+				return a.cell->name.str() < b.cell->name.str();
 			});
 			ModWalker graph(design, module);
 			auto known = defined_bits(graph);
 			pool<Cell *> cone;
 			output_cone(graph, graph.signal_outputs, cone);
-			std::vector<std::pair<Cell *, Form>> accepted;
-			for (auto [cell, form] : candidates) {
+			std::vector<Product> accepted;
+			for (const auto &product : candidates) {
+				auto *cell = product.cell;
 				if (!cone.count(cell) || !sole_output(graph, cell, ID::Y, cell->getPort(ID::Y)))
 					continue;
 				auto a = graph.sigmap(cell->getPort(ID::A));
 				auto b = graph.sigmap(cell->getPort(ID::B));
 				if (is_known(known, a) && is_known(known, b))
-					accepted.emplace_back(cell, form);
+					accepted.push_back(product);
 			}
 			int index = 0;
-			for (auto [cell, form] : accepted) {
+			std::vector<dadda::Endpoints> endpoints;
+			for (const auto &product : accepted) {
+				const auto form = product.form;
 				if (!kernels[form])
-					kernels[form] = std::make_unique<Kernel>(form);
-				log("BOOTH_DADDA_REPLACE %s %s %s\n", log_id(module->name), log_id(cell->name),
-				    booth[form].name);
-				kernels[form]->insert(module, cell, index++);
+					kernels[form] = std::make_unique<Kernel>(form, include_narrow);
+				const char *kind = product.shape.is_narrow() ? (product.shape.is_signed() ? "s16" : "u16") : booth[form].name;
+				log("BOOTH_DADDA_REPLACE %s %s %s\n", log_id(module->name), log_id(product.cell->name), kind);
+				kernels[form]->insert(module, product, index++, endpoints);
 				++replaced;
 			}
+			dadda::remember(design, module, endpoints);
 		}
 		struct rusage usage;
 		getrusage(RUSAGE_SELF, &usage);

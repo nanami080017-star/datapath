@@ -41,6 +41,9 @@ public:
     explicit AreaQuote(const Yosys::ModWalker &, const Yosys::pool<Yosys::Cell *> &boundaries = {});
     ~AreaQuote();
     Area total() const;
+#ifdef AUTO_NATIVE_PROTECTED_QUOTE
+    void log_protected_activity(int candidates) const;
+#endif
     Area change(std::span<const Rewrite *const>);
     Area change(const native_share::Plan &, std::optional<Region> *region = nullptr);
     Yosys::pool<Yosys::Cell *> live_after(const Rewrite &) const;

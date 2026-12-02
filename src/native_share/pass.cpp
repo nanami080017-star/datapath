@@ -14,14 +14,22 @@ using xls_share::Operators;
 using native_share::Plan;
 using xls_share::Visibility;
 
+struct CandidateRegion {
+    bool writable;
+    std::optional<AreaQuote::Region> quote;
+    dict<SigBit, bool> readable;
+};
+
 struct Circuit {
     const ModWalker &walker;
-    dict<Cell *, pool<Cell *>> inputs;
+    dict<Cell *, pool<Cell *>> users, reached;
     pool<Cell *> boundaries;
+    dict<std::pair<std::vector<Cell *>, SigSpec>, CandidateRegion> regions;
 
     explicit Circuit(const ModWalker &walker) : walker(walker)
     {
         SigCellGraph graph;
+        pool<Cell *> self_edges;
         for (auto cell : walker.module->cells()) {
             graph.node(cell);
             if (!xls_share::modeled(cell) || cell->get_bool_attribute(ID::keep))
@@ -32,27 +40,48 @@ struct Circuit {
                 for (auto driver : drivers)
                     boundaries.insert(driver.cell);
         for (const auto &[cell, bits] : walker.cell_inputs) {
-            auto &parents = inputs[cell];
+            pool<Cell *> parents;
             for (auto bit : bits) {
                 auto drivers = walker.signal_drivers.find(bit);
                 if (drivers != walker.signal_drivers.end())
                     for (auto driver : drivers->second)
                         parents.insert(driver.cell);
             }
-            for (auto parent : parents)
+            for (auto parent : parents) {
                 graph.add_edge(cell, parent);
+                users[parent].insert(cell);
+            }
+            if (parents.count(cell))
+                self_edges.insert(cell);
         }
         // The word graph can be cyclic even when its individual bits are not.
         TopoSortedSccs(graph, [&](int *first, int *last) {
             auto cell = graph.cell(*first);
-            auto parents = inputs.find(cell);
-            if (last - first > 1 || (parents != inputs.end() && parents->second.count(cell)))
+            if (last - first > 1 || self_edges.count(cell))
                 for (auto it = first; it != last; ++it)
                     boundaries.insert(graph.cell(*it));
         }).process_all();
     }
 
-    bool legal(const Plan &edit) const
+    const pool<Cell *> &downstream(Cell *cell)
+    {
+        auto [cached, fresh] = reached.emplace(cell, pool<Cell *>{});
+        auto &result = cached->second;
+        if (fresh) {
+            std::vector<Cell *> pending{cell};
+            result.insert(cell);
+            for (std::size_t i = 0; i < pending.size(); ++i) {
+                auto next = users.find(pending[i]);
+                if (next != users.end())
+                    for (auto user : next->second)
+                        if (result.insert(user).second)
+                            pending.push_back(user);
+            }
+        }
+        return result;
+    }
+
+    bool writable(const Plan &edit) const
     {
         pool<Cell *> writes;
         for (auto cell : edit.removed)
@@ -79,38 +108,50 @@ struct Circuit {
             }
         }
 
-        // Every external operand and guard must remain independent of the outputs
-        // written by the same plan, including through cells outside the cost model.
-        pool<Cell *> seen;
-        std::vector<Cell *> pending;
-        auto trace_inputs = [&](const native_share::Word &word) {
-            for (const auto &bit : word) {
-                if (bit.node >= 0) continue;
-                auto drivers = walker.signal_drivers.find(walker.sigmap(bit.external));
-                if (drivers != walker.signal_drivers.end())
-                    for (auto driver : drivers->second)
-                        if (seen.insert(driver.cell).second)
-                            pending.push_back(driver.cell);
-            }
+        return true;
+    }
+
+    CandidateRegion &region(const Plan &edit)
+    {
+        // Exposure, removal, and affected roots depend on this old boundary.
+        auto key = std::make_pair(edit.removed, edit.original);
+        auto found = regions.find(key);
+        if (found != regions.end())
+            return found->second;
+        return regions.emplace(std::move(key), CandidateRegion{writable(edit), {}, {}}).first->second;
+    }
+
+    bool legal(const Plan &edit, CandidateRegion &region)
+    {
+        if (!region.writable)
+            return false;
+        auto readable = [&](const native_share::PlanBit &bit) {
+            if (bit.node >= 0 || !bit.external.wire)
+                return true;
+            auto found = region.readable.find(bit.external);
+            if (found != region.readable.end())
+                return found->second;
+            // A new input may already depend on a removed cell, including
+            // through consumers outside the area model.
+            auto drivers = walker.signal_drivers.find(walker.sigmap(bit.external));
+            if (drivers != walker.signal_drivers.end())
+                for (auto driver : drivers->second)
+                    for (auto cell : edit.removed)
+                        if (downstream(cell).count(driver.cell))
+                            return region.readable[bit.external] = false;
+            return region.readable[bit.external] = true;
         };
-        trace_inputs(edit.replacement);
+        auto inputs_legal = [&](const native_share::Word &word) {
+            return std::all_of(word.begin(), word.end(), readable);
+        };
+        if (!inputs_legal(edit.replacement))
+            return false;
         for (const auto &node : edit.nodes) {
-            trace_inputs(node.a);
-            trace_inputs(node.b);
-            trace_inputs(node.s);
-            for (const auto &term : node.terms) {
-                trace_inputs(term.a);
-                trace_inputs(term.b);
-            }
-        }
-        for (std::size_t i = 0; i < pending.size(); ++i) {
-            auto cell = pending[i];
-            if (writes.count(cell)) return false;
-            auto parents = inputs.find(cell);
-            if (parents != inputs.end())
-                for (auto parent : parents->second)
-                    if (seen.insert(parent).second)
-                        pending.push_back(parent);
+            if (!inputs_legal(node.a) || !inputs_legal(node.b) || !inputs_legal(node.s))
+                return false;
+            for (const auto &term : node.terms)
+                if (!inputs_legal(term.a) || !inputs_legal(term.b))
+                    return false;
         }
         return true;
     }
@@ -148,56 +189,52 @@ static void optimize_module(Design *design, Module *module)
         std::optional<std::pair<Area, Area>> best_liberty;
         const auto liberty_path = design->scratchpad_get_string("datapath.liberty");
         Area delta = 0;
-        const bool seed_sum = design->scratchpad_get_bool("native_share.sum_binding");
-        std::vector<Cell *> sum_binding;
-        Area binding_delta = 0;
-        auto offer = [&](std::unique_ptr<Plan> candidate, native_share::BindingRegion *region) {
+        const bool sums = design->scratchpad_get_bool("native_share.sum_extract");
+        const bool seed_sum = sums && design->scratchpad_get_bool("native_share.sum_binding");
+        std::vector<native_share::BindingSeed> sum_bindings;
+        auto offer = [&](std::unique_ptr<Plan> candidate) {
             ++proposals;
-            if (!circuit.legal(*candidate)) {
+            auto &region = circuit.region(*candidate);
+            if (!circuit.legal(*candidate, region)) {
                 ++rejected;
-                return;
+                return false;
             }
             const std::string_view kind(candidate->kind);
             const bool lift = kind == "lift" || kind == "joint_lift";
             const bool binding = kind.starts_with("binding");
-            std::optional<AreaQuote::Region> lift_region;
-            if (lift) region = &lift_region;
             if (!quote) quote.emplace(walker, circuit.boundaries);
-            Area change = quote->change(*candidate, region);
+            Area change = quote->change(*candidate, &region.quote);
             log_debug("NATIVE_SHARE quote kind=%s size=%d delta=%.9f\n", candidate->kind,
                       GetSize(candidate->removed), double(change) / xls_share::characterized::scale);
-            // Rebuilding the binding around a common sum changes its routing cost.
-            // Seed that search from the best plain binding under the local quote.
-            if (seed_sum && kind == "binding" && change < binding_delta) {
-                binding_delta = change;
-                sum_binding = candidate->removed;
-            }
-            if (change >= delta) return;
+            if (change >= delta) return true;
             if (binding || lift) {
                 if (!routing_quote) routing_quote.emplace(walker, circuit.boundaries);
                 // A lift can introduce one-constant muxes the local quote folds away.
-                if (routing_quote->increases(*candidate, **region, lift)) return;
+                if (routing_quote->increases(*candidate, *region.quote, lift)) return true;
             }
             std::optional<std::pair<Area, Area>> liberty;
             if (binding && !liberty_path.empty()) {
-                liberty = routing_quote->liberty_areas(*candidate, **region, liberty_path);
+                liberty = routing_quote->liberty_areas(*candidate, *region.quote, liberty_path);
                 if (liberty->second > liberty->first) {
                     log_liberty_quote(*candidate, *liberty, true);
-                    return;
+                    return true;
                 }
             }
             best_liberty = liberty;
             delta = change;
             best = std::move(candidate);
+            return true;
         };
         if (ops.size() > 1)
-            native_share::bindings(ops, proof, offer);
+            native_share::bindings(ops, proof, [&](Cell *cell) -> const pool<Cell *> & {
+                return circuit.downstream(cell);
+            }, offer, seed_sum ? &sum_bindings : nullptr);
         if (!ops.empty())
             native_share::lifts(ops, proof, offer);
         if (ops.size() > 1 && design->scratchpad_get_bool("native_share.product_extract"))
             native_share::extract_products(ops, proof, offer);
-        if (ops.size() > 1 && design->scratchpad_get_bool("native_share.sum_extract"))
-            native_share::extract_sums(ops, proof, offer, sum_binding);
+        if (ops.size() > 1 && sums)
+            native_share::extract_sums(ops, proof, offer, sum_bindings);
         if (best) {
             if (best_liberty) log_liberty_quote(*best, *best_liberty, false);
             log("NATIVE_SHARE accept kind=%s size=%d delta=%.9f\n", best->kind,
@@ -205,6 +242,9 @@ static void optimize_module(Design *design, Module *module)
             best->apply(design, module, "NATIVE_SHARE");
         }
         if (quote) {
+#ifdef AUTO_NATIVE_PROTECTED_QUOTE
+            quote->log_protected_activity(proposals - rejected);
+#endif
             const auto scale = xls_share::characterized::scale;
             log("NATIVE_SHARE module=%s proposals=%d rejected=%d commits=%d estimated_area_before=%.9f estimated_area_after=%.9f\n",
                 log_id(module), proposals, rejected, int(bool(best)), double(quote->total()) / scale,

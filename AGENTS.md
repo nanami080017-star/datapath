@@ -4,10 +4,10 @@
 
 - 当前研究无时序约束的字级逻辑与互斥共享优化，只比较 CombArea。
 - 原始 RTL 和 Liberty 来自 benchmarks/rtl/MutexShare-Case-Set；原始 tc.sdc 随公开仓库保留，当前流程不读取。
-- 2026-11-28 用户确认根目录入口默认联合优化，使用 Yosys、原生字级共享、Booth＋Dadda、全加器与半加器保护和 DC map-only。DC 完成后记录面积和耗时。
+- 根目录默认使用 open-array-columns。Yosys 完成字级共享与 MUX 路由，宽乘积用 Booth＋Dadda，开放的乘加算术按位列压缩，按观察位生成进位，经加法器保护后交给 DC map-only。冻结阵列对照使用 `--flow array16-baseline`，先前的第六轮前端使用 `--flow sixth`。
 - 原版 Yosys＋ABC 面积基线由 `--flow baseline` 显式选择。两个流程均不读取 SDC 或计算 TNS。
 - 根目录 run.py 是唯一实验入口，支持 --case、--name 和 --jobs。结果保存在 run/，默认按北京时间命名。
-- 单例使用 YOSYS_MAX_THREADS=4 并绑定 4 个独立物理核；--jobs 控制并发，默认 10、最大 10；不同 case 的核心不重叠。不自行增加时延目标、驱动、负载或单元过滤。
+- 默认流程的单例设置 YOSYS_MAX_THREADS=4、DC max_cores=4，并继承 CPU 亲和性以便操作系统自由调度。`--jobs` 控制并发，默认 10、最大 10。不自行增加时延目标、驱动、负载或单元过滤。
 
 ## 上游流程与来源（高优先级）
 

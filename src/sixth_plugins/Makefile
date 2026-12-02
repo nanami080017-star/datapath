@@ -6,14 +6,14 @@ NATIVE := $(ROOT)/build/native_share/native_share.so
 CURRENT := $(ROOT)/src/current
 COMPILE = "$(CONFIG)" --exec --cxx --cxxflags -O2 -MMD -MP -I"$(ROOT)/tools/local/share/yosys/include" -I"$(ROOT)/src" -I"$(CURRENT)" -I"$(BUILD)"
 LINK = "$(CONFIG)" --exec --cxx --linkflags -shared
-NETWORK := mux_network_trial output_network macc_matching selector_lifting rewrite
+NETWORK := mux_network_trial output_network
 FORMS := s32 u32 s33
 PPG := $(foreach form,$(FORMS),$(BUILD)/$(form)/booth.il)
 vpath %.cpp $(CURRENT)
 
 .PHONY: all kernels
 all: kernels $(BUILD)/mux_network_trial.so $(BUILD)/mux_route_share.so $(BUILD)/adder_protection.so $(BUILD)/word_rewrite.so
-kernels: $(BUILD)/booth_dadda.so $(BUILD)/narrow_booth.so
+kernels: $(BUILD)/booth_dadda.so
 
 $(BUILD)/s32/booth.il: s32/booth32.v
 $(BUILD)/u32/booth.il: u32/booth32.v
@@ -27,6 +27,7 @@ $(BUILD)/booth_kernels.h: $(PPG) Makefile
 	{ for form in $(FORMS); do printf 'static constexpr char %s[] = R"booth(\n' "$$form"; cat "$(BUILD)/$$form/booth.il"; printf ')booth";\n'; done; } > "$@.tmp"
 	mv "$@.tmp" "$@"
 
+$(BUILD)/output_network.o: COMPILE += -DNATIVE_OUTPUT_NETWORK
 $(BUILD)/adder_protection.o: COMPILE += -I"$(ROOT)/tools/yosys"
 $(BUILD)/booth_dadda.o: $(BUILD)/booth_kernels.h
 $(BUILD)/mux_network_trial.so: $(addprefix $(BUILD)/,$(addsuffix .o,$(NETWORK))) $(NATIVE)

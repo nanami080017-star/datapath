@@ -1,6 +1,11 @@
 #include "gate_cost.h"
 #include "../native_share/plan.h"
 #include <map>
+#include <utility>
+
+#ifdef AUTO_NATIVE_PROTECTED_QUOTE
+#include "../auto_research/native_protected_quote/column_quote.h"
+#endif
 
 namespace xls_share {
 
@@ -163,13 +168,29 @@ static void account_logic(IdString type, int width, BitCost &cost, Port port, Ou
         extend(a,width,sign);extend(b,width,sign);
         bool subtract=type==ID($sub);
         if(subtract) for(int &bit:b) bit=cost.inv(bit);
+#ifdef AUTO_NATIVE_PROTECTED_QUOTE
+        if (cost.protected_arithmetic) {
+            output(ID::Y, cost.protected_adder(a, b, subtract ? 1 : 0).y);
+            return;
+        }
+#endif
         output(ID::Y,cost.adder(a,b,subtract?1:0).y);return;
     }
     if (type==ID($alu)) {
         auto b=port(ID::B);
         bool sign=signed_port(ID::A_SIGNED) && signed_port(ID::B_SIGNED);
-        extend(a,width,sign);extend(b,width,sign);
         int bi=port(ID::BI)[0],ci=port(ID::CI)[0];
+#ifdef AUTO_NATIVE_PROTECTED_QUOTE
+        if (cost.protected_arithmetic) {
+            extend(a, width, signed_port(ID::A_SIGNED));
+            extend(b, width, signed_port(ID::B_SIGNED));
+            for (int &bit : b) bit = cost.exclusive(bit, bi);
+            auto sum = cost.protected_adder(a, b, ci);
+            output(ID::Y, sum.y); output(ID::X, sum.p); output(ID::CO, sum.co);
+            return;
+        }
+#endif
+        extend(a,width,sign);extend(b,width,sign);
         for (int &bit : b) bit=cost.mux(bit,cost.inv(bit),bi);
         auto sum=cost.adder(a,b,ci);
         output(ID::Y,sum.y); output(ID::X,sum.p); output(ID::CO,sum.co); return;
@@ -238,7 +259,17 @@ static void account_logic(IdString type, int width, BitCost &cost, Port port, Ou
     output(ID::Y,y);
 }
 
+struct ArithmeticScope {
+    BitCost &cost;
+    bool previous;
+
+    ArithmeticScope(BitCost &cost, bool arithmetic)
+        : cost(cost), previous(std::exchange(cost.in_arithmetic, arithmetic)) {}
+    ~ArithmeticScope() { cost.in_arithmetic = previous; }
+};
+
 void account_cell(Cell *cell,const SigMap &map,BitCost &cost,const ReadBit &read,const BindBit &bind) {
+    ArithmeticScope scope(cost, arithmetic_cell(cell));
     auto port=[&](IdString name) {
         std::vector<int> value;
         for (auto bit : map(cell->getPort(name))) value.push_back(read(bit));
@@ -255,6 +286,16 @@ void account_cell(Cell *cell,const SigMap &map,BitCost &cost,const ReadBit &read
             for (const auto &t : macc.terms) add(t.in_a, t.in_b, t.is_signed, t.do_subtract);
         };
         auto input = [&](SigBit bit) { return physical_bit(bit, read(map(bit))); };
+#ifdef AUTO_NATIVE_PROTECTED_QUOTE
+        if (cost.protected_arithmetic) {
+            auto dedicated = product_arithmetic::standalone_product(cell);
+            if (!dedicated || !dedicated->is_wide_booth()) {
+                output(ID::Y, protected_columns(width, cost, visit, input));
+                return;
+            }
+            ++cost.legacy_wide_products;
+        }
+#endif
         output(ID::Y, arithmetic_bits(width, cost, visit, input));
     } else {
         account_logic(cell->type, width, cost, port, output,
@@ -264,6 +305,7 @@ void account_cell(Cell *cell,const SigMap &map,BitCost &cost,const ReadBit &read
 
 std::vector<int> account_node(const native_share::Node &node, BitCost &cost,
                               const std::function<int(const native_share::PlanBit &)> &read) {
+    ArithmeticScope scope(cost, node.type.in(ID($macc_v2), ID($alu)));
     if (node.type == ID($macc_v2)) {
         auto visit = [&](auto add) {
             for (const auto &t : node.terms) add(t.a, t.b, t.sign, t.subtract);
@@ -273,6 +315,15 @@ std::vector<int> account_node(const native_share::Node &node, BitCost &cost,
             if (bit.node < 0) return physical_bit(bit.external, value);
             return {{BitKey::Planned, bit.node, bit.offset}, value};
         };
+#ifdef AUTO_NATIVE_PROTECTED_QUOTE
+        if (cost.protected_arithmetic) {
+            if (node.terms.size() != 1 ||
+                !keep_wide_booth_quote(GetSize(node.terms.front().a), GetSize(node.terms.front().b),
+                                      node.width, node.terms.front().sign, node.terms.front().subtract))
+                return protected_columns(node.width, cost, visit, input);
+            ++cost.legacy_wide_products;
+        }
+#endif
         return arithmetic_bits(node.width, cost, visit, input);
     }
     auto port = [&](IdString name) {

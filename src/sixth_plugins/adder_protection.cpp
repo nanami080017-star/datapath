@@ -1,6 +1,7 @@
 #include "kernel/sigtools.h"
 #include "backends/verilog/verilog_backend.h"
 #include "liberty_cover.h"
+#include "compressor_endpoints.h"
 
 #include <array>
 #include <bitset>
@@ -16,6 +17,11 @@ namespace cover = xls_share::liberty_cover;
 using cover::Area;
 enum Role { A, B, C, S, M, P, U, V, ROLE_COUNT };
 const IdString fax = ID(FAX1), hax = ID(HAX1);
+#ifdef ADDER_PROTECT_DEFINED_XNOR
+constexpr auto protection_command = "adder_protect_defined";
+#else
+constexpr auto protection_command = "adder_protect";
+#endif
 const std::array<IdString, 5> area_cells{ID(XOR2X1), ID(OR2X1), ID(AND2X1), fax, hax};
 
 struct Areas {
@@ -110,6 +116,11 @@ struct GateGraph {
 		// Every admitted operation maps binary inputs to binary outputs.
 		static const pool<IdString> total{
 			ID($_AND_), ID($_OR_), ID($_XOR_), ID($_NOT_), ID($_MUX_),
+#ifdef ADDER_PROTECT_DEFINED_XNOR
+			// XNOR is total on binary inputs. It need not be an adder-cut gate
+			// to propagate the binary certificate to downstream adders.
+			ID($_XNOR_),
+#endif
 			ID($not), ID($pos), ID($neg), ID($and), ID($or), ID($xor), ID($xnor),
 			ID($logic_not), ID($logic_and), ID($logic_or), ID($reduce_and), ID($reduce_or),
 			ID($reduce_xor), ID($reduce_xnor), ID($reduce_bool), ID($lt), ID($le), ID($eq),
@@ -275,6 +286,10 @@ struct Cut {
 	Area gain;
 };
 
+struct Candidates {
+	std::vector<Cut> full, half;
+};
+
 struct Binding {
 	Cut cut;
 	IdString type;
@@ -289,10 +304,11 @@ struct AdderProtection {
 	const pool<SigBit> known, live;
 	dict<SigBit, std::string> names;
 	dict<SigBit, Gate> gates;
+	dict<SigBit, SigBit> canonical_outputs;
 	GateIndex and_raw, and_canonical, or_raw;
 	pool<SigBit> occupied;
 
-	AdderProtection(Module *module, Areas area)
+	AdderProtection(Module *module, Areas area, bool track_dadda)
 		: module(module), graph(module), area(area), known(graph.defined()), live(graph.live())
 	{
 		const VerilogNames verilog_name(module);
@@ -310,6 +326,8 @@ struct AdderProtection {
 			if (names.at(a).empty() || names.at(b).empty() || names.at(y).empty())
 				continue;
 			gates[y] = {cell, a, b};
+			if (track_dadda)
+				canonical_outputs[bit] = y;
 			if (cell->type == ID($_AND_)) {
 				and_raw[unordered_pair(a, b)].push_back(y);
 				and_canonical[unordered_pair(graph.canonical(a), graph.canonical(b))].push_back(y);
@@ -357,18 +375,66 @@ struct AdderProtection {
 			cuts.push_back(cut);
 	}
 
-	std::vector<Cut> candidates(bool full) const
+	Candidates candidates(const std::vector<dadda::Endpoints> &compressors) const
 	{
-		std::vector<Cut> cuts;
+		Candidates cuts;
+		pool<Pair> known_full;
+		pool<SigBit> known_half;
+		auto canonical_pair = [&](SigBit a, SigBit b) {
+			return unordered_pair(graph.canonical(a), graph.canonical(b));
+		};
+		for (const auto &ends : compressors) {
+			auto sum_out = canonical_outputs.find(graph.canonical(ends[dadda::SUM]));
+			auto carry_out = canonical_outputs.find(graph.canonical(ends[dadda::CARRY]));
+			if (sum_out == canonical_outputs.end() || carry_out == canonical_outputs.end())
+				continue;
+			const auto s = sum_out->second, m = carry_out->second;
+			const auto &sum = gates.at(s), &carry = gates.at(m);
+			if (sum.cell->type != ID($_XOR_))
+				continue;
+			const auto ab = canonical_pair(ends[dadda::A], ends[dadda::B]);
+			const auto third = graph.canonical(ends[dadda::C]);
+			if (third == State::S0) {
+				if (carry.cell->type == ID($_AND_) && canonical_pair(sum.a, sum.b) == ab &&
+				    canonical_pair(carry.a, carry.b) == ab && and_canonical.at(ab).size() == 1 &&
+				    known_half.insert(s).second)
+					append(cuts.half, {sum.a, sum.b, {}, s, m, {}, {}, {}}, false);
+				continue;
+			}
+			if (carry.cell->type != ID($_OR_))
+				continue;
+			for (auto p : {sum.a, sum.b}) {
+				auto propagate = gates.find(p);
+				const auto c = p == sum.a ? sum.b : sum.a;
+				if (graph.canonical(c) != third || propagate == gates.end() ||
+				    propagate->second.cell->type != ID($_XOR_))
+					continue;
+				const auto a = propagate->second.a, b = propagate->second.b;
+				if (canonical_pair(a, b) != ab || c == a || c == b)
+					continue;
+				const auto &generate = matches(and_raw, a, b), &merge = matches(and_raw, p, c);
+				if (generate.size() != 1 || merge.size() != 1)
+					continue;
+				const auto u = generate.front(), v = merge.front();
+				if (unordered_pair(carry.a, carry.b) != unordered_pair(u, v) ||
+				    or_raw.at(unordered_pair(u, v)).size() != 1 || !known_full.insert({s, p}).second)
+					continue;
+				append(cuts.full, {a, b, c, s, m, p, u, v}, true);
+			}
+		}
+		log("ADDER_PROTECT_DADDA FAX1_CUTS=%d HAX1_CUTS=%d\n", GetSize(cuts.full), GetSize(cuts.half));
+
+		// Only skip an orientation when its known carry is the unique one
+		// found by the original gate indexes. Other cuts still compete.
 		for (const auto &[s, sum] : gates) {
 			if (sum.cell->type != ID($_XOR_))
 				continue;
-			if (!full) {
+			if (!known_half.count(s))
 				for (auto m : matches(and_canonical, graph.canonical(sum.a), graph.canonical(sum.b)))
-					append(cuts, {sum.a, sum.b, {}, s, m, {}, {}, {}}, false);
-				continue;
-			}
+					append(cuts.half, {sum.a, sum.b, {}, s, m, {}, {}, {}}, false);
 			for (auto p : {sum.a, sum.b}) {
+				if (known_full.count({s, p}))
+					continue;
 				auto propagate = gates.find(p);
 				if (propagate == gates.end() || propagate->second.cell->type != ID($_XOR_))
 					continue;
@@ -379,15 +445,14 @@ struct AdderProtection {
 				for (auto u : matches(and_raw, a, b))
 					for (auto v : matches(and_raw, p, c))
 						for (auto m : matches(or_raw, u, v))
-							append(cuts, {a, b, c, s, m, p, u, v}, true);
+							append(cuts.full, {a, b, c, s, m, p, u, v}, true);
 			}
 		}
 		return cuts;
 	}
 
-	void select(bool full, std::vector<Binding> &bindings)
+	void select(bool full, std::vector<Cut> &cuts, std::vector<Binding> &bindings)
 	{
-		auto cuts = candidates(full);
 		int last = full ? V : M;
 		std::sort(cuts.begin(), cuts.end(), [&](const Cut &left, const Cut &right) {
 			if (left.gain != right.gain)
@@ -639,11 +704,11 @@ struct QuoteNetlist {
 };
 
 struct AdderProtectPass : Pass {
-	AdderProtectPass() : Pass("adder_protect", "protect area-saving full and half adders") {}
+	AdderProtectPass() : Pass(protection_command, "protect area-saving full and half adders") {}
 
 	void help() override
 	{
-		log("    adder_protect -manifest <manifest-file>\n");
+		log("    %s -manifest <manifest-file>\n", protection_command);
 		log("\n");
 		log("Replace disjoint scalar adder cuts in the current top module with FAX1 or\n");
 		log("HAX1 cells, and write the protected instances for DC map-only. The library\n");
@@ -671,10 +736,12 @@ struct AdderProtectPass : Pass {
 		std::ofstream manifest(manifest_path);
 		if (!manifest)
 			log_cmd_error("Cannot open adder protection manifest %s.\n", manifest_path);
-		AdderProtection protection(module, read_areas(design));
+		const auto compressors = dadda::take(design, module);
+		AdderProtection protection(module, read_areas(design), !compressors.empty());
+		auto cuts = protection.candidates(compressors);
 		std::vector<Binding> bindings;
-		protection.select(true, bindings);
-		protection.select(false, bindings);
+		protection.select(true, cuts.full, bindings);
+		protection.select(false, cuts.half, bindings);
 		if (!bindings.empty()) {
 			auto liberty_path = design->scratchpad_get_string("datapath.liberty");
 			if (liberty_path.empty())

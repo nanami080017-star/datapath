@@ -1,0 +1,12 @@
+#pragma once
+
+#include "resource_sharing.h"
+
+namespace xls_share {
+
+using OutputPlanOffer = std::function<void(std::unique_ptr<native_share::Plan>)>;
+
+void output_network_candidates(Yosys::Module *, const Operators &, Visibility &,
+                               const OutputPlanOffer &, bool coupled);
+
+} // namespace xls_share

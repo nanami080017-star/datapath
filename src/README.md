@@ -7,9 +7,21 @@
 | 历史多输出共享插件 | [current](current/) | [current/pass.cpp](current/pass.cpp) |
 | 旧 XLS 移植版 | Git 提交 `8e9c6a8` 中的 `src/xls_port/` | 同一提交中的 `src/xls_port/pass.cpp` |
 
-## 根入口使用的第六轮前端
+## 根入口默认前端
 
-[word_rewrite.cpp](sixth_plugins/word_rewrite.cpp) 在 Yosys 读取原始 Verilog 后处理整乘积 MUX、四因子平衡树和直接输出加法。`combined_flow.py` 调度原生共享、两个 MUX pass 和 Booth＋Dadda。[adder_protection.cpp](sixth_plugins/adder_protection.cpp) 在位级 RTLIL 上识别并估算可替换的门组，为两条映射路径写出同一份带 FAX1 和 HAX1 的网表。FA 先按原足迹排序，剩余 HA 按共享普通门分组，用同一套 Liberty 覆盖比较保留和展开。组合保护的完整报价若高于裸网表，则清空保护清单。DC 在链接后从实例清单设置 `dont_touch`。构建命令和 `--mapper` 用法见根 README。
+默认 `open-array-columns` 由 `array_frontend.py` 的 `open_array_stages()` 组装，`array_flow.py` 把生成的脚本交给冻结的调度器和 DC 后端。三个当前编译的模块如下。
+
+| 模块 | 负责的结构 |
+|---|---|
+| [mixed_depth](auto_research/mixed_depth/) | 乘积和 MUX 的字级候选、可观察范围内的成本与写回 |
+| [auto_matrix_guards](auto_research/columns/) | MACC 输入的二态判定、带权位列、带符号或无符号的压缩 |
+| [auto_carry](auto_research/carry/auto_carry.cpp) | 观察 `$alu`、`$add`、`$sub` 输出，用实际的结果和进位需求决定逐位实现 |
+
+原生 `opt_share`、MUX 路由、宽位 Booth、终端加法改写和 `adder_protect` 使用冻结快照中的实现。默认顺序、数据交接和实测见[代码审阅](../docs/默认综合流程与代码审阅.md)。`--flow sixth` 使用下面的第六轮前端。
+
+## 第六轮前端
+
+[word_rewrite.cpp](sixth_plugins/word_rewrite.cpp) 在 Yosys 读取原始 Verilog 后处理整乘积 MUX、四因子平衡树和直接输出加法。`combined_flow.py` 调度原生共享、两个 MUX pass 和 Booth＋Dadda。[adder_protection.cpp](sixth_plugins/adder_protection.cpp) 在位级 RTLIL 上识别并估算可替换的门组，为两条映射路径写出同一份带 FAX1 和 HAX1 的网表。FA 先按原足迹排序，剩余 HA 按共享普通门分组，用同一套 Liberty 覆盖比较保留和展开。组合保护的完整报价若高于裸网表，则清空保护清单。DC 在链接后从实例清单设置 `dont_touch`。要构建第六轮前端，先加载 `tools/env.sh`，再执行 `make -C src/native_share -j4` 和 `make -C src/sixth_plugins -j4`。
 
 ## 独立字级共享优化
 

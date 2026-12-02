@@ -147,61 +147,44 @@ bool same_layout(const Binding &a, const Binding &b)
         });
 }
 
-pool<Cell *> dependencies(const ModWalker &walker, const Operators &ops, const SigSpec &inputs)
-{
-    pool<Cell *> result, seen;
-    pool<SigBit> visited;
-    auto pending = walker.sigmap(inputs).to_sigbit_vector();
-    while (!pending.empty()) {
-        auto bit = pending.back();
-        pending.pop_back();
-        if (!bit.wire || !visited.insert(bit).second)
-            continue;
-        auto drivers = walker.signal_drivers.find(bit);
-        if (drivers == walker.signal_drivers.end())
-            continue;
-        for (auto driver : drivers->second) {
-            if (driver.port == ID::Y && ops.count(driver.cell))
-                result.insert(driver.cell);
-            if (!seen.insert(driver.cell).second)
-                continue;
-            auto more = walker.cell_inputs.find(driver.cell);
-            if (more != walker.cell_inputs.end())
-                pending.insert(pending.end(), more->second.begin(), more->second.end());
-        }
-    }
-    return result;
-}
-
 } // namespace
+
+PlanBit emit_resource_guard(Plan &plan, const Visibility &proof, dict<int, PlanBit> &emitted, int expr)
+{
+    if (expr == ezSAT::CONST_TRUE) return {SigBit(State::S1)};
+    if (expr == ezSAT::CONST_FALSE) return {SigBit(State::S0)};
+    if (proof.controls.count(expr)) return {proof.controls.at(expr)};
+    if (auto it = emitted.find(expr); it != emitted.end()) return it->second;
+    ezSAT::OpId type;
+    Word args;
+    for (int arg : proof.sat.ez->lookup_expression(expr, type))
+        args.push_back(emit_resource_guard(plan, proof, emitted, arg));
+    const auto op = type == ezSAT::OpNot ? ID($not) :
+                    type == ezSAT::OpAnd ? ID($reduce_and) : ID($reduce_or);
+    return emitted[expr] = plan.add({op, 1, std::move(args)}).front();
+}
 
 Word emit_resource_guards(Plan &plan, const Visibility &proof, const std::vector<int> &guards)
 {
     dict<int, PlanBit> emitted;
-    std::function<PlanBit(int)> emit = [&](int expr) -> PlanBit {
-        if (expr == ezSAT::CONST_TRUE) return PlanBit{SigBit(State::S1)};
-        if (expr == ezSAT::CONST_FALSE) return PlanBit{SigBit(State::S0)};
-        if (proof.controls.count(expr)) return PlanBit{proof.controls.at(expr)};
-        if (auto it = emitted.find(expr); it != emitted.end()) return it->second;
-        ezSAT::OpId type;
-        Word args;
-        for (int arg : proof.sat.ez->lookup_expression(expr, type))
-            args.push_back(emit(arg));
-        const auto op = type == ezSAT::OpNot ? ID($not) :
-                        type == ezSAT::OpAnd ? ID($reduce_and) : ID($reduce_or);
-        return emitted[expr] = plan.add({op, 1, std::move(args)}).front();
-    };
     Word result;
     for (int i = 1; i < GetSize(guards); ++i)
-        result.push_back(emit(guards[i]));
+        result.push_back(emit_resource_guard(plan, proof, emitted, guards[i]));
     return result;
 }
 
-Word select_words(Plan &plan, const std::vector<SigSpec> &words, const Word &guards)
+template<class Signal>
+static Word select(Plan &plan, const std::vector<Signal> &words, const Word &guards)
 {
     const auto &fallback = words.front();
-    dict<SigSpec, int> index;
-    std::vector<SigSpec> values;
+    auto to_word = [](const auto &signal) -> Word {
+        if constexpr (std::is_same_v<Signal, Word>)
+            return signal;
+        else
+            return word(signal);
+    };
+    dict<Signal, int> index;
+    std::vector<int> values;
     std::vector<Word> conditions;
     for (int i = 0; i < GetSize(guards); ++i) {
         const auto &data = words[i+1];
@@ -209,21 +192,32 @@ Word select_words(Plan &plan, const std::vector<SigSpec> &words, const Word &gua
             continue;
         auto [it, fresh] = index.emplace(data, GetSize(values));
         if (fresh) {
-            values.push_back(data);
+            values.push_back(i+1);
             conditions.emplace_back();
         }
         conditions[it->second].push_back(guards[i]);
     }
-    if (values.empty()) return word(fallback);
+    if (values.empty()) return to_word(fallback);
     Word data, selects;
     for (int i = 0; i < GetSize(values); ++i) {
-        for (auto bit : values[i]) data.push_back({bit});
+        auto bits = to_word(words[values[i]]);
+        data.insert(data.end(), bits.begin(), bits.end());
         const auto &condition = conditions[i];
         selects.push_back(condition.size() == 1 ? condition[0] :
                           plan.add({ID($reduce_or), 1, condition}).front());
     }
     return plan.add({selects.size() > 1 ? ID($pmux) : ID($mux), GetSize(fallback),
-                     word(fallback), std::move(data), std::move(selects)});
+                     to_word(fallback), std::move(data), std::move(selects)});
+}
+
+Word select_words(Plan &plan, const std::vector<SigSpec> &words, const Word &guards)
+{
+    return select(plan, words, guards);
+}
+
+Word select_words(Plan &plan, const std::vector<Word> &words, const Word &guards)
+{
+    return select(plan, words, guards);
 }
 
 Word Binding::emit(Plan &plan, const Word &guards, const OperandRoute &route,
@@ -283,7 +277,8 @@ std::vector<Binding> operand_bindings(const std::vector<Arithmetic> &choices, in
     return result;
 }
 
-void bindings(const Operators &operators, Visibility &proof, const Offer &offer)
+void bindings(const Operators &operators, Visibility &proof, const Downstream &downstream,
+              const Offer &offer, std::vector<BindingSeed> *seeds)
 {
     std::vector<Cell *> cells;
     for (const auto &[cell, arithmetic] : operators)
@@ -295,22 +290,39 @@ void bindings(const Operators &operators, Visibility &proof, const Offer &offer)
     int count = GetSize(cells);
 
     std::vector<int> demand;
-    std::vector<pool<Cell *>> reads;
-    for (auto cell : cells) {
+    dict<Cell *, pool<int>> readers;
+    const auto &walker = proof.walker;
+    for (int i = 0; i < count; ++i) {
+        auto cell = cells[i];
         demand.push_back(proof.of_cell(cell));
         auto inputs = proof.support(demand.back());
-        auto ports = proof.walker.cell_inputs.find(cell);
-        if (ports != proof.walker.cell_inputs.end())
+        auto ports = walker.cell_inputs.find(cell);
+        if (ports != walker.cell_inputs.end())
             for (auto bit : ports->second)
                 inputs.append(bit);
-        reads.push_back(dependencies(proof.walker, operators, inputs));
+        for (auto bit : walker.sigmap(inputs)) {
+            auto drivers = walker.signal_drivers.find(bit);
+            if (drivers != walker.signal_drivers.end())
+                for (auto driver : drivers->second)
+                    readers[driver.cell].insert(i);
+        }
     }
 
+    // Eligibility makes the arithmetic Y the only observable output.
+    // Look up the readers of each reachable driver once for each producer.
+    std::vector<pool<int>> depends_on(count);
+    for (int producer = 0; producer < count; ++producer)
+        for (auto driver : downstream(cells[producer])) {
+            auto found = readers.find(driver);
+            if (found != readers.end())
+                for (int reader : found->second)
+                    depends_on[reader].insert(producer);
+        }
     std::vector<std::vector<bool>> compatible(count, std::vector<bool>(count));
     for (int i = 0; i < count; ++i)
         for (int j = i+1; j < count; ++j)
-            if (!reads[i].count(cells[i]) && !reads[j].count(cells[j]) &&
-                !reads[i].count(cells[j]) && !reads[j].count(cells[i]) &&
+            if (!depends_on[i].count(i) && !depends_on[j].count(j) &&
+                !depends_on[i].count(j) && !depends_on[j].count(i) &&
                 proof.disjoint(demand[i], demand[j]))
                 compatible[i][j] = compatible[j][i] = true;
 
@@ -324,7 +336,7 @@ void bindings(const Operators &operators, Visibility &proof, const Offer &offer)
             std::vector<Cell *> cells;
             std::vector<Binding> layouts;
             std::optional<std::vector<int>> routing;
-            BindingRegion region;
+            bool seeded = false;
         };
         std::vector<Group> groups;
         auto add = [&](std::vector<int> members) {
@@ -337,7 +349,7 @@ void bindings(const Operators &operators, Visibility &proof, const Offer &offer)
                 group.push_back(cells[i]);
                 choices.push_back(operators.at(cells[i]));
             }
-            groups.push_back({std::move(group), operand_bindings(choices, candidate_limit), {}, {}});
+            groups.push_back({std::move(group), operand_bindings(choices, candidate_limit), {}});
         };
         for (int seed : neighbors) {
             if (GetSize(groups) >= candidate_limit/2)
@@ -363,8 +375,7 @@ void bindings(const Operators &operators, Visibility &proof, const Offer &offer)
                     break;
                 if (index >= GetSize(group.layouts))
                     continue;
-                // Layouts of this ordered group share SAT expressions and the old
-                // output region. Guard nodes are emitted into each plan's own indices.
+                // SAT expressions are shared by the group. Guard nodes use each plan's indices.
                 if (!group.routing)
                     group.routing.emplace(proof.routing(group.cells));
                 auto rewrite = std::make_unique<Plan>("binding");
@@ -377,7 +388,10 @@ void bindings(const Operators &operators, Visibility &proof, const Offer &offer)
                     rewrite->replacement.insert(rewrite->replacement.end(), shared.begin(),
                                                 shared.begin() + GetSize(original));
                 }
-                offer(std::move(rewrite), &group.region);
+                if (offer(std::move(rewrite)) && seeds && !group.seeded) {
+                    seeds->push_back({group.cells, *group.routing});
+                    group.seeded = true;
+                }
                 ++offered;
             }
     }

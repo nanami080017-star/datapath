@@ -13,7 +13,14 @@ namespace xls_share {
 // IDs denote shared Boolean functions; only nodes reachable from observed bits
 // contribute cost. Source term and port order define the proxy's compression tree.
 struct BitCost {
-    struct Node { Area area = 0; int op = -1, a = 0, b = 0, s = 0; };
+    struct Node {
+        Area area = 0;
+        int op = -1, a = 0, b = 0, s = 0;
+#ifdef AUTO_NATIVE_PROTECTED_QUOTE
+        int counter_peer = 0;
+        Area paired_discount = 0;
+#endif
+    };
     using Key = std::tuple<int,int,int,int>;
     struct Mark { size_t nodes, gates, inputs; };
     dict<SigBit,SigBit> aliases;
@@ -23,6 +30,14 @@ struct BitCost {
     std::vector<Key> new_gates;
     std::vector<SigBit> new_inputs;
     bool preserve_routed_mux = false;
+#ifdef AUTO_NATIVE_PROTECTED_QUOTE
+    bool protected_arithmetic = false;
+    int protected_maccs = 0, protected_adders = 0, legacy_wide_products = 0;
+#endif
+    bool in_arithmetic = false;
+    // Populated only for the post-MUX quote. Structural interning gives a
+    // shared gate a single origin and a single cost on both sides of an edit.
+    std::vector<bool> arithmetic_nodes;
 
     SigBit resolve(SigBit bit) const {
         auto found = aliases.find(bit);
@@ -33,7 +48,11 @@ struct BitCost {
         if (bit == State::S0) return 0;
         if (bit == State::S1) return 1;
         auto [it, added] = inputs.emplace(bit, GetSize(nodes));
-        if (added) { nodes.emplace_back(); new_inputs.push_back(bit); }
+        if (added) {
+            nodes.emplace_back();
+            new_inputs.push_back(bit);
+            if (!arithmetic_nodes.empty()) arithmetic_nodes.push_back(false);
+        }
         return it->second;
     }
     void bind(SigBit bit, int id) { if (bit.wire) inputs[bit] = id; }
@@ -43,6 +62,7 @@ struct BitCost {
         if (found != gates.end()) return found->second;
         int id = GetSize(nodes);
         nodes.push_back({area,op,a,b,s});
+        if (!arithmetic_nodes.empty()) arithmetic_nodes.push_back(in_arithmetic);
         gates.emplace(key,id); new_gates.push_back(key);
         return id;
     }
@@ -51,6 +71,7 @@ struct BitCost {
         while (new_gates.size() > m.gates) { gates.erase(new_gates.back()); new_gates.pop_back(); }
         while (new_inputs.size() > m.inputs) { inputs.erase(new_inputs.back()); new_inputs.pop_back(); }
         nodes.resize(m.nodes);
+        if (!arithmetic_nodes.empty()) arithmetic_nodes.resize(m.nodes);
     }
     Area measure(std::vector<int> pending) const {
         std::vector<bool> counted(nodes.size());
@@ -61,6 +82,10 @@ struct BitCost {
             counted[id] = true;
             const auto &n = nodes[id];
             area += n.area;
+#ifdef AUTO_NATIVE_PROTECTED_QUOTE
+            if (n.counter_peer && counted[n.counter_peer])
+                area -= n.paired_discount;
+#endif
             if (n.op >= 0) { pending.push_back(n.a); pending.push_back(n.b); pending.push_back(n.s); }
         }
         return area;
@@ -122,6 +147,46 @@ struct BitCost {
         return result;
     }
     struct Sum { std::vector<int> y, p, co; };
+#ifdef AUTO_NATIVE_PROTECTED_QUOTE
+    // GSCL45 FAX1/HAX1; solo majority uses OR2 plus three NAND2.
+    std::pair<int, int> protected_counter(int a, int b, int c) {
+        std::array<int, 3> pins{a, b, c};
+        std::sort(pins.begin(), pins.end());
+        std::tie(a, b, c) = std::tie(pins[0], pins[1], pins[2]);
+        if (a == b) return {c, a};
+        if (b == c) return {a, b};
+        if (opposite(a, b)) return {inv(c), c};
+        if (opposite(a, c)) return {inv(b), b};
+        if (opposite(b, c)) return {inv(a), a};
+        if (a == 0 && b == 1) return {inv(c), c};
+        if (a == 1) return {inv(exclusive(b, c)), either(b, c)};
+
+        constexpr Area ha = 4693000, fa = 8916700, nand2 = 1877200;
+        const bool half = (a == 0);
+        const int sum = make(half ? 5 : 7, a, b, c, half ? characterized::xor2 : fa);
+        const int carry = make(half ? 6 : 8, a, b, c,
+                               half ? characterized::and2 : characterized::or2 + 3 * nand2);
+        nodes[sum].counter_peer = carry;
+        nodes[carry].counter_peer = sum;
+        nodes[sum].paired_discount = nodes[carry].paired_discount =
+            nodes[sum].area + nodes[carry].area - (half ? ha : fa);
+        return {sum, carry};
+    }
+
+    Sum protected_adder(const std::vector<int> &a, const std::vector<int> &b, int carry) {
+        ++protected_adders;
+        Sum out;
+        for (int i=0; i<GetSize(a); ++i) {
+            const int incoming = carry;
+            const auto endpoints = protected_counter(a[i], b[i], carry);
+            carry = endpoints.second;
+            out.y.push_back(endpoints.first);
+            out.p.push_back(incoming == 0 ? endpoints.first : exclusive(a[i], b[i]));
+            out.co.push_back(carry);
+        }
+        return out;
+    }
+#endif
     Sum adder(const std::vector<int> &a, const std::vector<int> &b, int ci) {
         int width = GetSize(a), levels = 0;
         while ((1 << levels) < width) ++levels;

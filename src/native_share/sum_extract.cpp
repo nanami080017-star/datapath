@@ -73,62 +73,59 @@ void replace(Plan &plan, Cell *cell, std::span<const PlanBit> output)
 }
 
 void offer_joint(const Operators &ops, const Visibility &proof, const Offer &offer,
-                 const std::vector<Cell *> &binding, const std::vector<int> &routing,
-                 const std::vector<Match> &group, const std::array<Word, 3> &inputs)
+                 const BindingSeed &binding, const std::vector<Match> &group,
+                 const std::array<Word, 3> &inputs)
 {
-    std::vector<Match> outside;
-    for (const auto &matched : group)
-        if (std::find(binding.begin(), binding.end(), matched.cell) == binding.end())
-            outside.push_back(matched);
-    if (outside.empty() || outside.size() == group.size()) return;
+    dict<Cell *, Triple> matches;
+    for (const auto &match : group)
+        matches.emplace(match.cell, match.indices);
 
     std::vector<Arithmetic> residuals;
     std::vector<SigSpec> enables;
-    for (auto cell : binding) {
+    for (auto cell : binding.cells) {
         auto &arithmetic = residuals.emplace_back(ops.at(cell));
-        auto match = std::find_if(group.begin(), group.end(), [&](const Match &member) {
-            return member.cell == cell;
-        });
-        enables.emplace_back(match == group.end() ? State::S0 : State::S1);
-        if (match == group.end()) continue;
-        auto indices = match->indices;
+        auto match = matches.find(cell);
+        enables.emplace_back(match == matches.end() ? State::S0 : State::S1);
+        if (match == matches.end())
+            continue;
+        auto indices = match->second;
+        matches.erase(match);
         std::sort(indices.rbegin(), indices.rend());
         for (int index : indices)
             arithmetic.macc.terms.erase(arithmetic.macc.terms.begin() + index);
     }
 
-    BindingRegion region;
+    Plan prefix("binding_sum_value");
+    auto common = shared_sum(prefix, inputs[0], inputs[1], inputs[2], false);
+    auto guards = emit_resource_guards(prefix, proof, binding.routing);
+    auto enable = select_words(prefix, enables, guards);
+    // The common addend and residual must use the same exclusive routes,
+    // including the binding's default arm.
+    const auto &value = common.front();
+    Word zero(value.size(), {SigBit(State::S0)});
+    auto masked = prefix.add({ID($mux), GetSize(value), std::move(zero), value, enable});
+    std::array<Term, 1> extra{{{std::move(masked), {}, false, false}}};
+
     for (const auto &layout : operand_bindings(residuals, candidate_limit)) {
-        if (!layout.subtract.empty()) continue;
-        for (bool csa : {false, true}) {
-            auto plan = std::make_unique<Plan>(csa ? "binding_sum_csa" : "binding_sum_value");
-            auto common = shared_sum(*plan, inputs[0], inputs[1], inputs[2], csa);
-            auto guards = emit_resource_guards(*plan, proof, routing);
-            auto enable = select_words(*plan, enables, guards);
-            std::vector<Term> extra;
-            for (const auto &value : common) {
-                // The selected residual and these addends use the same
-                // exclusive routes, including the binding's default arm.
-                Word zero(value.size(), {SigBit(State::S0)});
-                auto masked = plan->add({ID($mux), GetSize(value), std::move(zero), value, enable});
-                extra.push_back({std::move(masked), {}, false, false});
-            }
-            auto joined = layout.emit(*plan, guards, {}, extra);
-            for (auto cell : binding)
-                replace(*plan, cell, std::span(joined).first(GetSize(cell->getPort(ID::Y))));
-            for (const auto &match : outside) {
+        if (!layout.subtract.empty())
+            continue;
+        auto plan = std::make_unique<Plan>(prefix);
+        auto joined = layout.emit(*plan, guards, {}, extra);
+        for (auto cell : binding.cells)
+            replace(*plan, cell, std::span(joined).first(GetSize(cell->getPort(ID::Y))));
+        for (const auto &match : group)
+            if (matches.count(match.cell)) {
                 auto result = rebuild_sum(*plan, ops.at(match.cell), match.indices, common);
                 replace(*plan, match.cell, result);
             }
-            offer(std::move(plan), &region);
-        }
+        offer(std::move(plan));
     }
 }
 
 } // namespace
 
 void extract_sums(const Operators &ops, Visibility &proof, const Offer &offer,
-                  const std::vector<Cell *> &binding)
+                  const std::vector<BindingSeed> &bindings)
 {
     std::vector<Cell *> cells;
     for (const auto &[cell, arithmetic] : ops)
@@ -177,7 +174,11 @@ void extract_sums(const Operators &ops, Visibility &proof, const Offer &offer,
     }
 
     dict<Cell *, bool> defined;
-    const auto routing = binding.empty() ? std::vector<int>{} : proof.routing(binding);
+    dict<Cell *, std::vector<int>> seeds_by_cell;
+    for (int i = 0; i < GetSize(bindings); ++i)
+        for (auto cell : bindings[i].cells)
+            seeds_by_cell[cell].push_back(i);
+    dict<std::vector<Cell *>, std::vector<int>> joint_seeds;
     for (const auto &[triple, members] : matches) {
         if (members.size() < 2) continue;
         std::vector<Match> group;
@@ -199,10 +200,30 @@ void extract_sums(const Operators &ops, Visibility &proof, const Offer &offer,
                 auto output = rebuild_sum(*plan, ops.at(matched.cell), matched.indices, common);
                 replace(*plan, matched.cell, output);
             }
-            offer(std::move(plan), nullptr);
+            offer(std::move(plan));
         }
-        if (!binding.empty())
-            offer_joint(ops, proof, offer, binding, routing, group, inputs);
+        if (bindings.empty())
+            continue;
+        std::vector<Cell *> participating;
+        for (const auto &match : group)
+            participating.push_back(match.cell);
+        auto [seeds, fresh] = joint_seeds.emplace(std::move(participating), std::vector<int>{});
+        if (fresh) {
+            // Triples with the same defined rows visit the same incident
+            // bindings. A joint plan must share the addend with an outside row.
+            std::map<int, int> overlap;
+            for (const auto &match : group) {
+                auto found = seeds_by_cell.find(match.cell);
+                if (found != seeds_by_cell.end())
+                    for (int seed : found->second)
+                        ++overlap[seed];
+            }
+            for (const auto &[seed, count] : overlap)
+                if (count < GetSize(group))
+                    seeds->second.push_back(seed);
+        }
+        for (int seed : seeds->second)
+            offer_joint(ops, proof, offer, bindings[seed], group, inputs);
     }
 }
 

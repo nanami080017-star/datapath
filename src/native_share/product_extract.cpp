@@ -187,7 +187,7 @@ void extract(Domain &domain, Visibility &proof, const Offer &offer)
                 plan->replacement.insert(plan->replacement.end(), output.bits.begin(), output.bits.end());
                 plan->replacement.insert(plan->replacement.end(), domain.width - GetSize(output.bits), fill);
             }
-            offer(std::move(plan), nullptr);
+            offer(std::move(plan));
         }
     }
 }

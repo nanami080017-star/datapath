@@ -11,6 +11,12 @@ struct PlanBit {
     Yosys::SigBit external;
     int node = -1, offset = 0;
     bool operator==(const PlanBit &) const = default;
+    Yosys::Hasher hash_into(Yosys::Hasher hash) const {
+        hash.eat(node);
+        hash.eat(offset);
+        hash.eat(external);
+        return hash;
+    }
 };
 using Word = std::vector<PlanBit>;
 

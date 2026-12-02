@@ -1,5 +1,5 @@
 #include "current/area_model.h"
-#include "current/resource_sharing.h"
+#include "current/mux_quote.h"
 #include "kernel/utils.h"
 #include "native_share/plan.h"
 #include <array>
@@ -12,7 +12,7 @@ USING_YOSYS_NAMESPACE
 using native_share::Plan;
 using native_share::Word;
 using native_share::word;
-using xls_share::Area;
+using xls_share::PostMuxCost;
 using xls_share::Visibility;
 
 PRIVATE_NAMESPACE_BEGIN
@@ -59,7 +59,7 @@ struct Requirement {
 
 struct Quotation {
     int count = 0, best_index = 0;
-    Area best_delta = 0;
+    PostMuxCost best;
 };
 
 using Clock = std::chrono::steady_clock;
@@ -67,7 +67,7 @@ using Clock = std::chrono::steady_clock;
 struct Search {
     int seeds = 0, proposals = 0, dependency_rejects = 0;
     int guard_rejects = 0, selector_tests = 0, conflict_rejects = 0;
-    Area winning_delta = 0;
+    PostMuxCost winning_cost;
     int winning_index = 0;
     Module *module = nullptr;
     std::unique_ptr<Plan> winner;
@@ -131,7 +131,7 @@ class Windows {
     Visibility proof;
     Search &search;
     std::map<Guards, SigBit> unions;
-    std::unique_ptr<xls_share::AreaQuote> area;
+    xls_share::PostMuxQuote area;
     dict<Cell *, pool<SigBit>> fanouts;
 
     bool uniquely_driven(SigBit bit) const
@@ -366,26 +366,25 @@ class Windows {
     void quote(Kind kind, std::unique_ptr<Plan> plan, const ArmPair &first, const ArmPair *second,
                const Predicate &selector, const Predicate &gate_a, const Predicate &gate_b, bool fixed)
     {
-        if (!area)
-            area = std::make_unique<xls_share::AreaQuote>(walker);
-        Area before = area->total(), delta = area->change(*plan);
+        auto cost = area.quote(*plan);
         int index = ++search.proposals;
         auto &stat = search.kinds[kind];
         ++stat.count;
-        if (!stat.best_index || delta < stat.best_delta) {
+        if (!stat.best_index || cost.better_than(stat.best)) {
             stat.best_index = index;
-            stat.best_delta = delta;
+            stat.best = cost;
         }
         log("MUX_ROUTE_SHARE quote proposal=%d kind=%s module=%s cell=%s peer=%s "
             "selector=%s enable=%s peer_enable=%s mode=%s before=%.9f after=%.9f delta=%.9f\n",
             index, kind_name[kind], log_id(walker.module), log_id(first.route->cell),
             second ? log_id(second->route->cell) : "-", predicate_name(selector).c_str(),
             predicate_name(gate_a).c_str(), predicate_name(gate_b).c_str(),
-            fixed ? "existing" : "new", double(before) / xls_share::characterized::scale,
-            double(before + delta) / xls_share::characterized::scale,
-            double(delta) / xls_share::characterized::scale);
-        if (delta < search.winning_delta) {
-            search.winning_delta = delta;
+            fixed ? "existing" : "new", double(cost.before) / xls_share::characterized::scale,
+            double(cost.before + cost.structural_delta) / xls_share::characterized::scale,
+            double(cost.structural_delta) / xls_share::characterized::scale);
+        cost.log_region("MUX_ROUTE_SHARE", index);
+        if (cost.delta() < 0 && cost.better_than(search.winning_cost)) {
+            search.winning_cost = cost;
             search.winning_index = index;
             search.winner = std::move(plan);
             search.module = walker.module;
@@ -457,8 +456,8 @@ class Windows {
     }
 
 public:
-    Windows(ModWalker &walker, Search &search)
-        : walker(walker), proof(walker, boundaries(walker)), search(search)
+    Windows(ModWalker &walker, Search &search, const std::string &liberty_path)
+        : walker(walker), proof(walker, boundaries(walker)), search(search), area(walker, liberty_path)
     {
         proof.sat.max_cell_complexity = 4;
         for (auto cell : walker.module->cells()) {
@@ -579,18 +578,19 @@ struct MuxRouteSharePass : Pass {
         // The historical -trial override belongs to the isolated route experiment.
         extra_args(args, 1, design);
         auto start = Clock::now();
+        const auto liberty_path = design->scratchpad_get_string("datapath.liberty");
         auto modules = design->selected_unboxed_whole_modules();
         std::sort(modules.begin(), modules.end(), [](Module *a, Module *b) { return a->name < b->name; });
         for (auto module : modules) {
             ModWalker walker(design, module);
             if (combinational_dag(walker))
-                Windows(walker, search).run();
+                Windows(walker, search, liberty_path).run();
             else
                 log("MUX_ROUTE_SHARE skip module=%s reason=combinational_cycle\n", log_id(module));
         }
         if (search.winner) {
             log("MUX_ROUTE_SHARE select proposal=%d policy=strict delta=%.9f\n", search.winning_index,
-                double(search.winning_delta) / xls_share::characterized::scale);
+                double(search.winning_cost.delta()) / xls_share::characterized::scale);
             search.winner->apply(design, search.module, "MUX_ROUTE_SHARE");
             Pass::call(design, "opt_clean");
         }
@@ -598,7 +598,7 @@ struct MuxRouteSharePass : Pass {
             auto stat = search.kinds[kind];
             log("MUX_ROUTE_SHARE kind=%s proposals=%d best_proposal=%d best_delta=%.9f\n",
                 kind_name[kind], stat.count, stat.best_index,
-                double(stat.best_delta) / xls_share::characterized::scale);
+                double(stat.best.delta()) / xls_share::characterized::scale);
         }
         log("MUX_ROUTE_SHARE selector_tests=%d guard_rejects=%d dependency_rejects=%d "
             "conflict_rejects=%d\n", search.selector_tests, search.guard_rejects,

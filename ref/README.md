@@ -2,6 +2,8 @@
 
 - [逻辑与互斥共享优化阅读指南](READING_GUIDE.md)：18 篇论文的宏观顺序、主要内容、精读位置与源码入口。
 
+- [MUX 共享与加法器保护的面积估计](papers/area_estimation/README.md) 汇总六篇原文、现有面积对照和局部库单元覆盖方案。
+
 - problem/：题目原始图片。
 - papers/、patents/：原始论文、学位论文和专利资料。
 - docs/：上游工具文档及公开技术资料。

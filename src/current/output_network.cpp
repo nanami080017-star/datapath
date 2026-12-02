@@ -1,4 +1,8 @@
-#include "resource_sharing.h"
+#include "output_network.h"
+#ifdef NATIVE_OUTPUT_NETWORK
+#include "selector_terms.h"
+#include "../native_share/candidates.h"
+#endif
 #include "../../tools/yosys/kernel/topo_scc.h"
 
 USING_YOSYS_NAMESPACE
@@ -195,27 +199,148 @@ struct Network {
     }
 };
 
-struct Builder {
-    Network &net;
-    bool lift = false;
-    int lift_depth = 0;
-    std::unique_ptr<Rewrite> rewrite = std::make_unique<Rewrite>("output_network");
-    dict<int, SigBit> emitted_guards;
-    dict<Cell *, dict<Cell *, SigSpec>> assigned;
-    dict<Cell *, SigSpec> results;
+#ifdef NATIVE_OUTPUT_NETWORK
 
-    SigBit guard_bit(int expr)
+using Edit = native_share::Plan;
+using Value = native_share::Word;
+using Bit = native_share::PlanBit;
+using Route = std::function<Value(const std::vector<Value> &)>;
+
+Value bits(const SigSpec &signal) { return native_share::word(signal); }
+Bit bits_at(SigBit bit) { return {bit}; }
+Value controls(const std::vector<Bit> &bits) { return bits; }
+
+struct Emission {
+    dict<int, Bit> guards;
+
+    Bit guard_bit(Edit &edit, Visibility &proof, int expr)
+    {
+        return native_share::emit_resource_guard(edit, proof, guards, expr);
+    }
+
+    static Value select(Edit &edit, const std::vector<Value> &arms, const Value &controls)
+    {
+        return native_share::select_words(edit, arms, controls);
+    }
+
+    Value bind(Edit &edit, std::vector<Arithmetic> operations, const std::vector<Cell *> &choices,
+               Network &net, bool lift, int &depth, const Route &route)
+    {
+        pool<Cell *> active(choices.begin(), choices.end());
+        return emit_binding(edit, operations, net, active, lift, depth, route);
+    }
+
+    static void replace(Edit &edit, Cell *root, const Value &output)
+    {
+        edit.removed.push_back(root);
+        edit.original.append(root->getPort(ID::Y));
+        edit.replacement.insert(edit.replacement.end(), output.begin(), output.end());
+    }
+
+    struct Dependencies {
+        const Edit &edit;
+        std::vector<char> status;
+
+        explicit Dependencies(const Edit &edit) : edit(edit), status(edit.nodes.size()) {}
+
+        bool validate(const Value &value, const std::function<bool(SigBit)> &external)
+        {
+            for (const auto &bit : value) {
+                if (bit.node < 0) {
+                    if (!external(bit.external)) return false;
+                    continue;
+                }
+                auto &state = status[bit.node];
+                if (state == 1) return false;
+                if (state == 2) continue;
+                state = 1;
+                const auto &node = edit.nodes[bit.node];
+                if (!validate(node.a, external) || !validate(node.b, external) ||
+                    !validate(node.s, external))
+                    return false;
+                for (const auto &term : node.terms)
+                    if (!validate(term.a, external) || !validate(term.b, external))
+                        return false;
+                state = 2;
+            }
+            return true;
+        }
+    };
+
+private:
+    static Value emit_binding(Edit &edit, const std::vector<Arithmetic> &operations, Network &net,
+                              pool<Cell *> &active, bool lift, int &depth, const Route &route)
+    {
+        auto layouts = native_share::operand_bindings(operations, 1);
+        return layouts.front().emit(edit, {}, [&](const std::vector<SigSpec> &operands) {
+            auto segments = lift ? lift_segments(operands, net.ops, net.proof, &active)
+                                 : std::vector<LiftSegment>{};
+            if (segments.empty()) {
+                std::vector<Value> data;
+                for (const auto &operand : operands) data.push_back(bits(operand));
+                return route(data);
+            }
+            std::vector<std::vector<Value>> routed;
+            for (auto &segment : segments) {
+                auto &data = routed.emplace_back();
+                const int size = segment.end - segment.start;
+                for (const auto &operand : operands)
+                    data.push_back(bits(operand.extract(segment.start, size)));
+                for (auto &[offset, members, terms, producers] : segment.groups) {
+                    std::vector<Arithmetic> choices;
+                    for (auto &term : terms)
+                        choices.push_back(std::move(term.second));
+                    // The shared slice is observed only on these original arms.
+                    auto child_route = [&](const std::vector<Value> &words) {
+                        std::vector<Value> parent(operands.size(), words.front());
+                        for (int i = 0; i < GetSize(terms); ++i)
+                            parent[terms[i].first] = words[i];
+                        return route(parent);
+                    };
+                    int child_depth = 0;
+                    active.insert(producers.begin(), producers.end());
+                    auto shared = emit_binding(edit, choices, net, active, true, child_depth, child_route);
+                    for (auto producer : producers) active.erase(producer);
+                    for (const auto &[arm, arithmetic] : terms)
+                        data[arm] = Value(shared.begin() + offset, shared.begin() + offset + size);
+                    depth = std::max(depth, child_depth + 1);
+                }
+            }
+            Value result;
+            for (const auto &data : routed) {
+                auto selected = route(data);
+                result.insert(result.end(), selected.begin(), selected.end());
+            }
+            return result;
+        });
+    }
+};
+
+#else
+
+using Edit = Rewrite;
+using Value = SigSpec;
+using Bit = SigBit;
+using Route = OperandRoute;
+
+Value bits(const SigSpec &signal) { return signal; }
+Bit bits_at(SigBit bit) { return bit; }
+Value controls(const std::vector<Bit> &bits) { return SigSpec(bits); }
+
+struct Emission {
+    dict<int, Bit> emitted_guards;
+
+    Bit guard_bit(Edit &edit, Visibility &proof, int expr)
     {
         if (expr == ezSAT::CONST_TRUE) return State::S1;
         if (expr == ezSAT::CONST_FALSE) return State::S0;
-        auto &proof = net.proof;
         if (proof.controls.count(expr)) return proof.controls.at(expr);
         auto known = emitted_guards.find(expr);
         if (known != emitted_guards.end()) return known->second;
         ezSAT::OpId op;
         SigSpec args;
-        for (int arg : proof.sat.ez->lookup_expression(expr, op)) args.append(guard_bit(arg));
-        auto &patch = rewrite->patch;
+        for (int arg : proof.sat.ez->lookup_expression(expr, op)) args.append(guard_bit(edit, proof, arg));
+        auto &patch = edit.patch;
         auto y = patch.addWire(patch_id(&patch), 1);
         if (op == ezSAT::OpNot)
             patch.addNot(patch_id(&patch), args, y);
@@ -226,21 +351,91 @@ struct Builder {
         return emitted_guards[expr] = SigBit(y);
     }
 
+    static Value select(Edit &edit, const std::vector<Value> &arms, const Value &controls)
+    {
+        return select_words(&edit.patch, arms, controls);
+    }
+
+    static Value bind(Edit &edit, std::vector<Arithmetic> operations, const std::vector<Cell *> &choices,
+                      Network &net, bool lift, int &depth, const Route &route)
+    {
+        Module labels;
+        auto tags = labels.addWire(ID($arms), GetSize(choices)-1);
+        auto binding = plan_arithmetic(operations, tags);
+        return lift ? bind_with_lifting(&edit.patch, binding, tags, net.ops, net.proof, depth, route, choices)
+                    : binding.emit(&edit.patch, tags, route);
+    }
+
+    static void replace(Edit &edit, Cell *root, const Value &output)
+    {
+        edit.removed.push_back(root);
+        edit.original.append(root->getPort(ID::Y));
+        edit.replacement.append(output);
+    }
+
+    struct Dependencies {
+        dict<SigBit, Cell *> drivers;
+        dict<Cell *, bool> valid;
+
+        explicit Dependencies(Edit &edit)
+        {
+            for (auto cell : edit.patch.cells())
+                for (auto bit : cell->getPort(ID::Y))
+                    drivers[bit] = cell;
+        }
+
+        bool validate(const Value &value, const std::function<bool(SigBit)> &external)
+        {
+            for (auto bit : value) {
+                auto it = drivers.find(bit);
+                if (it == drivers.end()) {
+                    if (!external(bit)) return false;
+                    continue;
+                }
+                auto cell = it->second;
+                auto [state, added] = valid.emplace(cell, false);
+                if (!added) {
+                    if (!state->second) return false;
+                    continue;
+                }
+                for (const auto &[port, data] : cell->connections())
+                    if (cell->input(port) && !validate(data, external)) return false;
+                valid[cell] = true;
+            }
+            return true;
+        }
+    };
+};
+
+#endif
+
+struct Builder {
+    Network &net;
+    bool lift = false;
+    int lift_depth = 0;
+    std::unique_ptr<Edit> edit = std::make_unique<Edit>("output_network");
+    Emission emit;
+    dict<Cell *, dict<Cell *, int>> assigned;
+    std::vector<Value> bound_units;
+    dict<Cell *, Value> results;
+
+    Bit guard_bit(int expr) { return emit.guard_bit(*edit, net.proof, expr); }
+
     // A bypass or an unassigned branch imposes no constraint on this operand.
-    SigSpec project(Cell *cell, const dict<Cell *, SigSpec> &inputs, dict<Cell *, SigSpec> &memo)
+    Value project(Cell *cell, const dict<Cell *, Value> &inputs, dict<Cell *, Value> &memo)
     {
         if (inputs.count(cell)) return inputs.at(cell);
         if (!net.muxes.count(cell)) return {};
         if (memo.count(cell)) return memo.at(cell);
         const auto &node = net.muxes.at(cell);
-        std::vector<SigSpec> arms;
+        std::vector<Value> arms;
         for (auto child : node.word_sources)
-            arms.push_back(child ? project(child, inputs, memo) : SigSpec());
-        auto defined = std::find_if(arms.begin(), arms.end(), [](const SigSpec &v) { return !v.empty(); });
-        if (defined == arms.end()) return memo[cell] = SigSpec();
+            arms.push_back(child ? project(child, inputs, memo) : Value());
+        auto defined = std::find_if(arms.begin(), arms.end(), [](const Value &v) { return !v.empty(); });
+        if (defined == arms.end()) return memo[cell] = Value();
         for (auto &arm : arms)
             if (arm.empty()) arm = *defined;
-        return memo[cell] = select_words(&rewrite->patch, arms, node.select);
+        return memo[cell] = emit.select(*edit, arms, bits(node.select));
     }
 
     void bind(const Unit &unit)
@@ -263,94 +458,83 @@ struct Builder {
             active.push_back(net.proof.sat.ez->expression(ezSAT::OpOr, guards));
         }
 
-        auto route = [&](const std::vector<SigSpec> &data) {
-            if (std::all_of(data.begin()+1, data.end(), [&](const SigSpec &word) { return word == data[0]; }))
+        auto route = [&](const std::vector<Value> &data) {
+            if (std::all_of(data.begin()+1, data.end(), [&](const Value &word) { return word == data[0]; }))
                 return data[0];
-            SigSpec selected;
+            Value selected;
             for (int i = 0; i < GetSize(roots); ++i) {
                 auto root = roots[i];
                 const auto &row = rows.at(root);
-                SigSpec value;
+                Value value;
                 if (net.muxes.at(root).one_source) {
-                    dict<Cell *, SigSpec> inputs, memo;
+                    dict<Cell *, Value> inputs, memo;
                     for (auto req : row) inputs[req.op] = data[index.at(req.op)];
                     value = project(root, inputs, memo);
                 } else {
                     // A concatenated arm can simultaneously request different operations.
                     // The unit contains only the subset proved mutually exclusive.
-                    std::vector<SigSpec> words;
-                    SigSpec guards;
+                    std::vector<Value> words;
+                    std::vector<Bit> guards;
                     for (auto req : row) {
-                        if (!words.empty()) guards.append(guard_bit(req.guard));
+                        if (!words.empty()) guards.push_back(guard_bit(req.guard));
                         words.push_back(data[index.at(req.op)]);
                     }
-                    value = select_words(&rewrite->patch, words, guards);
+                    value = emit.select(*edit, words, controls(guards));
                 }
                 if (i == 0) selected = value;
                 else if (value != selected)
-                    selected = select_words(&rewrite->patch, {selected, value}, guard_bit(active[i]));
+                    selected = emit.select(*edit, {selected, value}, {guard_bit(active[i])});
             }
             return selected;
         };
-        // Labels only identify arms for the operand-assignment cost.
-        // The emitted operand network follows the original selector DAG above.
-        Module labels;
-        auto tags = labels.addWire(ID($arms), GetSize(choices)-1);
-        auto binding = plan_arithmetic(operations, tags);
-        auto result = lift ? bind_with_lifting(&rewrite->patch, binding, tags, net.ops, net.proof,
-                                               lift_depth, route, choices)
-                           : binding.emit(&rewrite->patch, tags, route);
-        for (auto req : unit) assigned[req.root][req.op] = result;
+        int id = GetSize(bound_units);
+        bound_units.push_back(emit.bind(*edit, std::move(operations), choices, net, lift, lift_depth, route));
+        for (auto req : unit) assigned[req.root][req.op] = id;
     }
 
-    SigSpec rebuild(Cell *cell, const dict<Cell *, SigSpec> &bound, dict<Cell *, SigSpec> &memo)
+    Value rebuild(Cell *cell, const dict<Cell *, int> &bound, dict<Cell *, Value> &memo)
     {
         if (memo.count(cell)) return memo.at(cell);
         const auto &node = net.muxes.at(cell);
-        auto arms = node.arms;
-        for (auto &arm : arms)
+        std::vector<Value> arms;
+        bool changed = false;
+        for (const auto &signal : node.arms) arms.push_back(bits(signal));
+        for (int index = 0; index < GetSize(arms); ++index) {
+            auto &arm = arms[index];
             for (int bit = 0; bit < GetSize(arm); ++bit) {
-                auto it = net.drivers.find(arm[bit]);
+                auto it = net.drivers.find(node.arms[index][bit]);
                 if (it == net.drivers.end()) continue;
                 auto src = it->second;
                 if (bound.count(src.cell))
-                    arm[bit] = bound.at(src.cell)[src.offset];
+                    arm[bit] = bound_units[bound.at(src.cell)][src.offset];
                 else if (net.muxes.count(src.cell))
                     arm[bit] = rebuild(src.cell, bound, memo)[src.offset];
+                changed |= arm[bit] != bits_at(node.arms[index][bit]);
             }
-        if (arms == node.arms) return memo[cell] = node.output;
-        return memo[cell] = select_words(&rewrite->patch, arms, node.select);
+        }
+        if (!changed) return memo[cell] = bits(node.output);
+        return memo[cell] = emit.select(*edit, arms, bits(node.select));
     }
 
     bool acyclic() const
     {
-        const auto &walker = net.walker;
-        dict<SigBit, Cell *> added;
-        for (auto cell : rewrite->patch.cells())
-            for (auto bit : cell->getPort(ID::Y)) added[bit] = cell;
+        Emission::Dependencies dependencies(*edit);
         pool<Cell *> active, done;
-        std::function<bool(Cell *)> visit = [&](Cell *cell) {
-            if (cell->module != &rewrite->patch) cell = net.component.at(cell);
+        std::function<bool(Cell *)> visit;
+        std::function<bool(SigBit)> external = [&](SigBit bit) {
+            auto producers = net.walker.signal_drivers.find(net.walker.sigmap(bit));
+            if (producers != net.walker.signal_drivers.end())
+                for (auto driver : producers->second)
+                    if (!visit(driver.cell)) return false;
+            return true;
+        };
+        visit = [&](Cell *cell) {
+            cell = net.component.at(cell);
             if (done.count(cell)) return true;
             if (!active.insert(cell).second) return false;
-            auto inputs_ok = [&](const auto &inputs) {
-                for (SigBit bit : inputs) {
-                    if (added.count(bit)) {
-                        if (!visit(added.at(bit))) return false;
-                    } else {
-                        auto producers = walker.signal_drivers.find(walker.sigmap(bit));
-                        if (producers != walker.signal_drivers.end())
-                            for (auto driver : producers->second)
-                                if (!visit(driver.cell)) return false;
-                    }
-                }
-                return true;
-            };
-            if (results.count(cell)) {
-                if (!inputs_ok(results.at(cell))) return false;
-            } else if (cell->module == &rewrite->patch) {
-                for (const auto &[port, data] : cell->connections())
-                    if (cell->input(port) && !inputs_ok(data)) return false;
+            auto result = results.find(cell);
+            if (result != results.end()) {
+                if (!dependencies.validate(result->second, external)) return false;
             } else {
                 for (auto parent : net.predecessors.at(cell))
                     if (!visit(parent)) return false;
@@ -359,15 +543,15 @@ struct Builder {
             done.insert(cell);
             return true;
         };
-        for (const auto &entry : results)
-            if (!visit(entry.first)) return false;
+        for (const auto &[root, value] : results)
+            if (!visit(root)) return false;
         return true;
     }
 
     bool shares_between_outputs() const
     {
         dict<Cell *, Cell *> original_owner;
-        dict<SigSpec, Cell *> unit_owner;
+        dict<int, Cell *> unit_owner;
         for (const auto &item : results) {
             auto root = item.first;
             for (const auto &[source, unit] : assigned.at(root)) {
@@ -379,7 +563,7 @@ struct Builder {
         return false;
     }
 
-    std::unique_ptr<Rewrite> build(const std::vector<Cell *> &roots, const std::vector<Unit> &units,
+    std::unique_ptr<Edit> build(const std::vector<Cell *> &roots, const std::vector<Unit> &units,
                                    bool coupled)
     {
         pool<Cell *> selected(roots.begin(), roots.end());
@@ -391,13 +575,11 @@ struct Builder {
         }
         for (auto root : roots) {
             if (!assigned.count(root)) continue;
-            dict<Cell *, SigSpec> memo;
+            dict<Cell *, Value> memo;
             auto output = rebuild(root, assigned.at(root), memo);
-            if (output == net.muxes.at(root).output) continue;
+            if (output == bits(net.muxes.at(root).output)) continue;
             results[root] = output;
-            rewrite->removed.push_back(root);
-            rewrite->original.append(root->getPort(ID::Y));
-            rewrite->replacement.append(output);
+            emit.replace(*edit, root, output);
         }
         // A single-root patch reads only that root's original transitive inputs.
         // Its singleton SCC has no self-edge. Shared units across roots require
@@ -406,13 +588,12 @@ struct Builder {
         if (roots.size() > 1 && !acyclic()) return {};
         // Interior muxes and producers with fanout outside these roots stay live.
         // Full-DAG costing and opt_clean account for their actual remaining uses.
-        return std::move(rewrite);
+        return std::move(edit);
     }
 };
 
-} // namespace
-
-void output_network_candidates(Module *module, const Operators &ops, Visibility &proof, RewriteSearch &search, bool coupled)
+template<class Offer>
+void search_network(Module *module, const Operators &ops, Visibility &proof, bool coupled, const Offer &accept)
 {
     if (ops.size() < 2) return;
     Network net(module, ops, proof);
@@ -450,14 +631,14 @@ void output_network_candidates(Module *module, const Operators &ops, Visibility 
         Builder builder{net, true};
         auto expanded = builder.build(roots, units, requires_coupling);
         if (!builder.lift_depth) {
-            if (expanded) search.offer(std::move(expanded));
+            if (expanded) accept(std::move(expanded), nullptr);
             return;
         }
         auto direct = Builder{net}.build(roots, units, requires_coupling);
         if (expanded)
             log("XLS output network lifting: roots=%d lift_depth=%d.\n", GetSize(roots), builder.lift_depth);
-        if (direct) search.offer(std::move(direct), std::move(expanded));
-        else if (expanded) search.offer(std::move(expanded));
+        if (direct) accept(std::move(direct), std::move(expanded));
+        else if (expanded) accept(std::move(expanded), nullptr);
     };
     pool<Cell *> visited;
     for (auto root : net.roots) {
@@ -473,4 +654,30 @@ void output_network_candidates(Module *module, const Operators &ops, Visibility 
         offer(component, coupled);
     }
 }
+
+} // namespace
+
+#ifdef NATIVE_OUTPUT_NETWORK
+
+void output_network_candidates(Module *module, const Operators &ops, Visibility &proof,
+                               const OutputPlanOffer &offer, bool coupled)
+{
+    search_network(module, ops, proof, coupled, [&](std::unique_ptr<Edit> plan, std::unique_ptr<Edit> sibling) {
+        offer(std::move(plan));
+        if (sibling) offer(std::move(sibling));
+    });
+}
+
+#else
+
+void output_network_candidates(Module *module, const Operators &ops, Visibility &proof,
+                               RewriteSearch &search, bool coupled)
+{
+    search_network(module, ops, proof, coupled, [&](std::unique_ptr<Edit> edit, std::unique_ptr<Edit> sibling) {
+        search.offer(std::move(edit), std::move(sibling));
+    });
+}
+
+#endif
+
 } // namespace xls_share

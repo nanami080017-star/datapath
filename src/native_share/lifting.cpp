@@ -387,7 +387,7 @@ void lifts(const Operators &ops, Visibility &proof, const Offer &offer)
         auto rewrite = std::make_unique<Plan>("joint_lift");
         for (const auto &[selector, variant] : plan)
             rewrite->append(*all[selector][variant].rewrite);
-        offer(std::move(rewrite), nullptr);
+        offer(std::move(rewrite));
     };
 
     std::vector<int> parent(all.size());
@@ -436,7 +436,7 @@ void lifts(const Operators &ops, Visibility &proof, const Offer &offer)
         joint(plan);
     for (auto &options : all)
         for (auto &option : options)
-            offer(std::move(option.rewrite), nullptr);
+            offer(std::move(option.rewrite));
 }
 
 } // namespace native_share

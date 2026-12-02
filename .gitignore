@@ -1,11 +1,38 @@
+# Local synthesis results and interactive tool output
 /run/
+/abc.history
+/modules.json
+
 __pycache__/
 *.py[cod]
+.DS_Store
 
 # Local installations and build dependencies
 /tools/local/
 /tools/deps/
 /build/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+CMakeUserPresets.json
+cmake-build-*/
+compile_commands.json
+build.ninja
+.ninja_deps
+.ninja_log
+*.o
+*.so
+*.a
+*.dylib
+
+# Local frozen experiment results and tool installations
+# The replay runner reads the source commit metadata in reference/run.json.
+/baselines/array16/reference/*
+!/baselines/array16/reference/run.json
+/baselines/array16/snapshot/build/
+/baselines/array16/snapshot/tools/local/
+/baselines/array16/snapshot/tools/deps/
 
 # Downloaded snapshots; source URLs and commits are in ref/SOURCES.json
 /baselines/logic/E-Syn/
