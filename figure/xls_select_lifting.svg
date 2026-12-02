@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="330" viewBox="0 0 1100 330">
+<defs><style>text{font-family:Arial,"PingFang SC",sans-serif;font-size:20px;fill:#172b44}.title{font-size:23px;font-weight:600}.small{font-size:15px}.op{fill:#deedff;stroke:#32679e;stroke-width:2}.mux{fill:#eee6ff;stroke:#7556a5;stroke-width:2}.w{fill:none;stroke:#34465e;stroke-width:2}</style></defs>
+<rect width="1100" height="330" fill="white"/>
+<text x="50" y="38" class="title">变换前</text><text x="615" y="38" class="title">select_lifting 后</text>
+<path d="M550 55V300" stroke="#ddd"/>
+<text x="30" y="96">a</text><text x="30" y="126">b</text>
+<path class="w" d="M50 90H130M50 120H130"/>
+<rect class="op" x="130" y="75" width="80" height="60" rx="5"/><text x="163" y="112">+</text>
+<text x="30" y="226">a</text><text x="30" y="256">c</text>
+<path class="w" d="M50 220H130M50 250H130"/>
+<rect class="op" x="130" y="205" width="80" height="60" rx="5"/><text x="163" y="242">+</text>
+<path class="w" d="M210 105H280V145H340M210 235H280V195H340"/>
+<rect class="mux" x="340" y="125" width="95" height="90" rx="5"/>
+<text class="small" x="347" y="149">1</text><text class="small" x="347" y="199">0</text><text x="367" y="177">MUX</text>
+<path class="w" d="M387 95V125M435 170H490"/><text x="381" y="84">s</text><text x="500" y="177">y</text>
+<text x="605" y="156">b</text><text x="605" y="206">c</text>
+<path class="w" d="M625 150H690M625 200H690"/>
+<rect class="mux" x="690" y="130" width="95" height="90" rx="5"/>
+<text class="small" x="697" y="154">1</text><text class="small" x="697" y="204">0</text><text x="717" y="182">MUX</text>
+<path class="w" d="M737 100V130M785 175H925"/>
+<text x="731" y="90">s</text><text x="830" y="112">a</text><path class="w" d="M850 106H885V145H925"/>
+<rect class="op" x="925" y="130" width="80" height="60" rx="5"/><text x="958" y="167">+</text>
+<path class="w" d="M1005 160H1050"/><text x="1060" y="166">y</text>
+</svg>

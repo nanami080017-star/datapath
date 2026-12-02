@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="650" viewBox="0 0 760 650" role="img" aria-labelledby="title">
+<title id="title">两个不同 MUX 前的加法器共用一个加法器</title>
+<rect width="760" height="650" fill="white"/>
+<style>
+text{font-family:Arial,"PingFang SC","Noto Sans CJK SC",sans-serif;fill:#243446;font-size:20px}
+.w{fill:none;stroke:#34495e;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.m{fill:#f3f5f7;stroke:#34495e;stroke-width:2}
+.a{fill:#e7f0fa;stroke:#34495e;stroke-width:2}
+.plus{font-size:38px;text-anchor:middle}
+.mux{font-size:16px;text-anchor:middle}
+.port{font-size:13px}
+</style>
+<text x="24" y="29">原电路</text>
+<rect class="a" x="130" y="45" width="60" height="70"/>
+<text class="plus" x="160" y="94">+</text>
+<path class="w" d="M80 60H130 M80 100H130 M190 80H310"/>
+<text x="58" y="66">a</text><text x="58" y="106">b</text><text x="240" y="68">p</text>
+<path class="m" d="M310 60L370 75V125L310 140Z"/>
+<text class="mux" x="342" y="106">MUX</text>
+<text class="port" x="316" y="85">1</text><text class="port" x="316" y="125">0</text>
+<path class="w" d="M290 120H310 M340 42V67 M370 100H665"/>
+<text x="270" y="126">0</text><text x="335" y="33">s</text><text x="680" y="106">y₁</text>
+<rect class="a" x="130" y="215" width="60" height="70"/>
+<text class="plus" x="160" y="264">+</text>
+<path class="w" d="M80 230H130 M80 270H130 M190 250H310"/>
+<text x="58" y="236">c</text><text x="58" y="276">d</text><text x="240" y="238">q</text>
+<path class="m" d="M310 190L370 205V255L310 270Z"/>
+<text class="mux" x="342" y="236">MUX</text>
+<text class="port" x="316" y="215">1</text><text class="port" x="316" y="255">0</text>
+<path class="w" d="M290 210H310 M340 172V197 M370 230H665"/>
+<text x="270" y="216">0</text><text x="335" y="163">s</text><text x="680" y="236">y₂</text>
+<line x1="24" y1="314" x2="728" y2="314" stroke="#d8dfe6"/>
+<g transform="translate(0 330)">
+<text x="24" y="29">共享后</text>
+<path class="m" d="M130 55L190 70V120L130 135Z"/>
+<text class="mux" x="162" y="101">MUX</text>
+<text class="port" x="136" y="80">1</text><text class="port" x="136" y="120">0</text>
+<path class="w" d="M80 75H130 M80 115H130 M160 37V62 M190 95H250V150H300"/>
+<text x="58" y="81">a</text><text x="58" y="121">c</text><text x="155" y="28">s</text>
+<path class="m" d="M130 195L190 210V260L130 275Z"/>
+<text class="mux" x="162" y="241">MUX</text>
+<text class="port" x="136" y="220">1</text><text class="port" x="136" y="260">0</text>
+<path class="w" d="M80 215H130 M80 255H130 M160 177V202 M190 235H250V190H300"/>
+<text x="58" y="221">b</text><text x="58" y="261">d</text><text x="155" y="168">s</text>
+<rect class="a" x="300" y="130" width="70" height="80"/>
+<text class="plus" x="335" y="184">+</text>
+<path class="w" d="M370 170H430 M430 95V245 M430 95H530 M430 245H530"/>
+<circle cx="430" cy="170" r="4" fill="#34495e"/>
+<text x="445" y="161">z</text>
+<path class="m" d="M530 75L590 90V140L530 155Z"/>
+<text class="mux" x="562" y="121">MUX</text>
+<text class="port" x="536" y="100">1</text><text class="port" x="536" y="140">0</text>
+<path class="w" d="M510 135H530 M560 57V82 M590 115H665"/>
+<text x="490" y="141">0</text><text x="555" y="48">s</text><text x="680" y="121">y₁</text>
+<path class="m" d="M530 185L590 200V250L530 265Z"/>
+<text class="mux" x="562" y="231">MUX</text>
+<text class="port" x="536" y="210">1</text><text class="port" x="536" y="250">0</text>
+<path class="w" d="M510 205H530 M560 167V192 M590 225H665"/>
+<text x="490" y="211">0</text><text x="555" y="158">s</text><text x="680" y="231">y₂</text>
+</g>
+</svg>

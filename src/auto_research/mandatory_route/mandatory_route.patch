@@ -1,0 +1,192 @@
+--- word_rewrite.cpp
++++ mandatory_route.cpp
+@@ -616,7 +616,13 @@
+ 	dict<Cell *, std::array<int, 3>> packed;
+ 	std::vector<int> sinks;
+ 	std::vector<std::vector<int>> new_deps;
+-	std::map<std::pair<bool, int>, std::map<int, int>> seeds;
++	// Seed classes are separate for paired trees, original binding, and
++	// residual bindings that keep a paid top-level product as an output arm.
++	std::map<std::pair<int, int>, std::map<int, int>> seeds;
++	dict<Cell *, Product> products;
++	pool<int> paid_regions;
++	pool<std::pair<int, int>> paid_variants;
++	int paid_leaves = 0;
+ 
+ 	Netlist(Graph &graph, Prices &prices) : graph(graph), words{graph, prices, {}, {}}
+ 	{
+@@ -722,26 +728,41 @@
+ 		return false;
+ 	}
+ 
+-	void offer(int old, int option, RewriteKind kind)
+-	{
+-		if (originals[old].variant_kinds.emplace(option, kind).second)
++	void offer(int old, int option, RewriteKind kind, bool paid = false)
++	{
++		if (originals[old].variant_kinds.emplace(option, kind).second) {
+ 			originals[old].variants.push_back(option);
+-	}
+-
+-	void generate()
+-	{
+-		dict<Cell *, Product> products;
+-		for (const auto &old : originals)
+-			if (old.cell->type == ID($mul))
+-				if (auto row = product(graph, old.cell))
+-					products.emplace(old.cell, std::move(*row));
++			if (paid)
++				paid_variants.insert({old, option});
++		}
++	}
++
++	bool paid_product(const SigSpec &output) const
++	{
++		// The whole original product already has unconditional observers.
++		// A use in a choice arm cannot make its computation removable.
++		for (SigBit bit : output)
++			if (!graph.walk.signal_outputs.count(bit))
++				return false;
++		return true;
++	}
++
++	void generate(bool paid = false)
++	{
++		if (!paid)
++			for (const auto &old : originals)
++				if (old.cell->type == ID($mul))
++					if (auto row = product(graph, old.cell))
++						products.emplace(old.cell, std::move(*row));
+ 
+ 		for (int id = 0; id < GetSize(originals); ++id) {
++			if (paid && !paid_regions.count(id))
++				continue;
+ 			const auto &old = originals[id];
+ 			int width = GetSize(old.output);
+ 			bool pure = !old.fusion_blockers || !old.fusion_blockers->empty();
+ 			auto row = products.find(old.cell);
+-			if (row != products.end() && GetSize(row->second.factors) == 4) {
++			if (!paid && row != products.end() && GetSize(row->second.factors) == 4) {
+ 				static constexpr int pairs[][4] = {{0, 1, 2, 3}, {0, 2, 1, 3}, {0, 3, 1, 2}};
+ 				bool sign = row->second.sign;
+ 				const auto &f = row->second.factors;
+@@ -776,11 +797,31 @@
+ 				if (it != products.end())
+ 					families[{GetSize(it->second.factors), it->second.sign}].emplace_back(i, &it->second);
+ 			}
+-			for (const auto &[key, rows] : families) {
++			bool top_reader = false;
++			for (SigBit bit : old.output)
++				top_reader |= graph.walk.signal_outputs.count(bit);
++
++			for (const auto &[key, family] : families) {
+ 				// An atomic product's two operands are already a binding
+ 				// candidate after alumacc, with the full affine users visible.
+-				if (GetSize(rows) < 2 || key.first == 2)
++				if (GetSize(family) < 2 || key.first == 2)
+ 					continue;
++				Rows residual;
++				if (top_reader)
++					for (const auto &row : family)
++						if (!paid_product(region.nodes[row.first].value))
++							residual.push_back(row);
++				const bool has_paid_arm = top_reader && GetSize(residual) >= 2 &&
++				                          GetSize(residual) < GetSize(family);
++				if (has_paid_arm && !paid)
++					paid_regions.insert(id);
++				if (paid && !has_paid_arm)
++					continue;
++				if (paid)
++					paid_leaves += GetSize(family) - GetSize(residual);
++				// Factor routing projects only the residual requests. The
++				// existing result routing retains the omitted whole arms.
++				const Rows &rows = paid ? residual : family;
+ 				RewriteKind kind = key.first == 3 ? Mux3f : Mux4f;
+ 				Placement raw;
+ 				for (const auto &[at, item] : rows) {
+@@ -796,7 +837,7 @@
+ 				         std::make_pair(&raw, false), std::make_pair(&aligned, false),
+ 				         std::make_pair(&aligned, true)})
+ 					for (int option : shared_products(region, words, rows, *placement, grouped, pure || has_bypass)) {
+-						offer(id, option, kind);
++						offer(id, option, kind, paid);
+ 						if (seed < 0)
+ 							seed = option;
+ 					}
+@@ -804,7 +845,7 @@
+ 				// all of them can expose deletion that no local update sees.
+ 				for (const auto &[at, item] : rows) {
+ 					int original = ids.at(graph.whole_producer(region.nodes[at].value));
+-					seeds[{true, original}].emplace(id, seed);
++					seeds[{paid ? 2 : 1, original}].emplace(id, seed);
+ 				}
+ 			}
+ 		}
+@@ -877,9 +918,8 @@
+ 		        (trial.wide >= base.wide && trial.wide + trial.narrow >= base.wide + base.narrow));
+ 	}
+ 
+-	Choice select() const
+-	{
+-		Choice best(originals.size());
++	Choice select(Choice best) const
++	{
+ 		Quote baseline = measure(best).quote;
+ 		auto improve = [&](Choice choice) {
+ 			Quote current = measure(choice).quote;
+@@ -1036,14 +1076,14 @@
+ }
+ 
+ struct SixthWordRewritePass : Pass {
+-	SixthWordRewritePass() : Pass("sixth_word_rewrite", "select product and output addition implementations") {}
++	SixthWordRewritePass() : Pass("mandatory_route", "select product and output addition implementations") {}
+ 
+ 	void help() override
+ 	{
+-		log("\n    sixth_word_rewrite [-array16|-booth4]\n");
++		log("\n    mandatory_route [-array16|-booth4]\n");
+ 		log("Choose among existing products, paired trees and shared operand lanes in tc.\n");
+ 		log("Run after proc and before wreduce/alumacc. The option names the narrow lowering.\n");
+-		log("\n    sixth_word_rewrite -ripple\n");
++		log("\n    mandatory_route -ripple\n");
+ 		log("Lower isolated direct output additions after the word-level sharing passes.\n\n");
+ 	}
+ 
+@@ -1058,7 +1098,7 @@
+ 			else if (args[1] == "-booth4")
+ 				narrow = Narrow::Radix4;
+ 			else if (!ripple)
+-				log_cmd_error("Unknown sixth_word_rewrite option %s.\n", args[1].c_str());
++				log_cmd_error("Unknown mandatory_route option %s.\n", args[1].c_str());
+ 		}
+ 		extra_args(args, args.size() > 1 ? 2 : 1, design);
+ 		RewriteCounts counts{};
+@@ -1073,7 +1113,27 @@
+ 			} else {
+ 				Netlist netlist(graph, prices);
+ 				netlist.generate();
+-				counts = netlist.apply(netlist.select());
++				// Complete the original search before extending the arena.
++				// The second search starts from its already valid choice.
++				auto original = netlist.select(Choice(netlist.originals.size()));
++				auto selected = original;
++				if (!netlist.paid_regions.empty()) {
++					netlist.generate(true);
++					if (!netlist.paid_variants.empty())
++						selected = netlist.select(original);
++				}
++				int committed = 0;
++				for (int i = 0; i < GetSize(selected); ++i)
++					if (selected[i] && netlist.paid_variants.count({i, *selected[i]}))
++						++committed;
++				const auto before = netlist.measure(original).quote.area;
++				const auto after = netlist.measure(selected).quote.area;
++				log("MANDATORY_ROUTE module=%s regions=%d leaves=%d candidates=%d commits=%d "
++				    "quoted_before=%lld quoted_after=%lld\n",
++				    log_id(module), GetSize(netlist.paid_regions), netlist.paid_leaves,
++				    GetSize(netlist.paid_variants), committed, static_cast<long long>(before),
++				    static_cast<long long>(after));
++				counts = netlist.apply(selected);
+ 			}
+ 		}
+ 		double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

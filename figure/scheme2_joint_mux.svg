@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="490" viewBox="0 0 1200 490">
+<defs><style>
+text{font-family:Arial,"PingFang SC",sans-serif;fill:#172b44;font-size:19px}
+.title{font-size:24px;font-weight:600}.small{font-size:16px}
+.add{fill:#deedff;stroke:#32679e;stroke-width:2}
+.mux{fill:#eee6ff;stroke:#7556a5;stroke-width:2}
+.w{fill:none;stroke:#34465e;stroke-width:2}
+</style></defs>
+<rect width="1200" height="490" fill="white"/>
+<text class="title" x="45" y="40">原结构：3 个加法器 + 2 个 MUX</text>
+<text class="title" x="625" y="40">方案二：2 个加法器 + 4 个 MUX</text>
+<path d="M580 70V460" stroke="#ddd"/>
+<text x="35" y="129">a, b</text><path class="w" d="M85 123H120"/>
+<rect class="add" x="120" y="98" width="75" height="50" rx="5"/><text x="150" y="130">+</text>
+<text x="35" y="259">c, d</text><path class="w" d="M85 253H120"/>
+<rect class="add" x="120" y="228" width="75" height="50" rx="5"/><text x="150" y="260">+</text>
+<text x="35" y="389">e, f</text><path class="w" d="M85 383H120"/>
+<rect class="add" x="120" y="358" width="75" height="50" rx="5"/><text x="150" y="390">+</text>
+<path class="w" d="M195 123H285V160H350"/>
+<text x="208" y="113">p</text>
+<path class="w" d="M195 253H255M255 253V200H350M255 253V320H350"/>
+<text x="208" y="242">q</text><circle cx="255" cy="253" r="4" fill="#34465e"/>
+<path class="w" d="M195 383H285V360H350"/><text x="208" y="373">r</text>
+<rect class="mux" x="350" y="140" width="90" height="80" rx="5"/>
+<text class="small" x="357" y="164">1</text><text class="small" x="357" y="204">0</text><text x="375" y="187">MUX</text>
+<path class="w" d="M395 100V140M440 180H505"/><text x="389" y="90">s</text><text x="517" y="186">y</text>
+<rect class="mux" x="350" y="300" width="90" height="80" rx="5"/>
+<text class="small" x="357" y="324">1</text><text class="small" x="357" y="364">0</text><text x="375" y="347">MUX</text>
+<path class="w" d="M395 260V300M440 340H505"/><text x="389" y="250">t</text><text x="517" y="346">z</text>
+<text x="645" y="117">a</text><text x="645" y="147">c</text><path class="w" d="M665 111H735M665 141H735"/>
+<rect class="mux" x="735" y="96" width="90" height="60" rx="5"/><text class="small" x="742" y="115">1</text><text class="small" x="742" y="145">0</text><text x="760" y="132">MUX</text>
+<text x="773" y="76">s</text><path class="w" d="M780 80V96"/>
+<text x="645" y="207">b</text><text x="645" y="237">d</text><path class="w" d="M665 201H735M665 231H735"/>
+<rect class="mux" x="735" y="186" width="90" height="60" rx="5"/><text class="small" x="742" y="205">1</text><text class="small" x="742" y="235">0</text><text x="760" y="222">MUX</text>
+<text x="773" y="176">s</text><path class="w" d="M780 178V186"/>
+<path class="w" d="M825 126H930V156H980M825 216H930V186H980"/>
+<rect class="add" x="980" y="141" width="75" height="60" rx="5"/><text x="1010" y="178">+</text>
+<path class="w" d="M1055 171H1120"/><text x="1130" y="177">y</text>
+<text x="645" y="317">c</text><text x="645" y="347">e</text><path class="w" d="M665 311H735M665 341H735"/>
+<rect class="mux" x="735" y="296" width="90" height="60" rx="5"/><text class="small" x="742" y="315">1</text><text class="small" x="742" y="345">0</text><text x="760" y="332">MUX</text>
+<text x="773" y="276">t</text><path class="w" d="M780 280V296"/>
+<text x="645" y="407">d</text><text x="645" y="437">f</text><path class="w" d="M665 401H735M665 431H735"/>
+<rect class="mux" x="735" y="386" width="90" height="60" rx="5"/><text class="small" x="742" y="405">1</text><text class="small" x="742" y="435">0</text><text x="760" y="422">MUX</text>
+<text x="773" y="376">t</text><path class="w" d="M780 378V386"/>
+<path class="w" d="M825 326H930V356H980M825 416H930V386H980"/>
+<rect class="add" x="980" y="341" width="75" height="60" rx="5"/><text x="1010" y="378">+</text>
+<path class="w" d="M1055 371H1120"/><text x="1130" y="377">z</text>
+</svg>

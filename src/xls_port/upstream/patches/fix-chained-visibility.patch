@@ -1,0 +1,217 @@
+diff --git a/xls/passes/resource_sharing_pass.cc b/xls/passes/resource_sharing_pass.cc
+index 6b84665..daee6f7 100644
+--- a/xls/passes/resource_sharing_pass.cc
++++ b/xls/passes/resource_sharing_pass.cc
+@@ -2048,59 +2048,120 @@ ResourceSharingPass::SelectFoldingActionsForGraph(
+ 
+ namespace {
+ 
+-// Precomputes visibility IR expressions for all foldings on the unmodified
+-// def-use DAG, accumulating expressions across chained foldings.
+-//
+-// Constructing these expressions on the unmodified def-use DAG prevents
+-// foldings from invalidating the analysis used to collect visibility edges,
+-// and requires us to accumulate visibility expressions so we can OR them
+-// in the event previous foldings have joined a from node of the current
+-// folding into other nodes.
++// Build selectors against the unchanged graph. A locally simplified selector
++// for a member of an earlier fold need not exclude a later competitor.
+ absl::StatusOr<
+     absl::flat_hash_map<const NaryFoldingAction*, std::vector<Node*>>>
+ PrecomputeVisibilityExpressions(
+     FunctionBase* f, VisibilityBuilder* visibility_builder,
++    const VisibilityAnalysis* general_visibility,
+     const std::vector<std::unique_ptr<NaryFoldingAction>>&
+         folding_actions_to_perform) {
+   absl::flat_hash_map<const NaryFoldingAction*, std::vector<Node*>>
+       precomputed_from_used;
+-  absl::flat_hash_map<Node*, std::vector<Node*>> accumulated_exprs;
+-  for (const std::unique_ptr<NaryFoldingAction>& folding :
+-       folding_actions_to_perform) {
+-    // Collect visibility expressions of all nodes folded into `to_node`.
+-    // If `to_node` is folded into another node by a later folding, we'll know
+-    // what visibility expressions to accumulate for that latter action.
+-    std::vector<Node*>& to_exprs = accumulated_exprs[folding->GetTo()];
++  absl::flat_hash_map<Node*, std::vector<Node*>> folded_members;
++  absl::flat_hash_set<Node*> removed;
++  std::optional<ResourceSharingPass::VisibilityAnalyses> owned_visibility;
++  for (const auto& folding : folding_actions_to_perform) {
++    Node* target = folding->GetTo();
++    if (removed.contains(target) ||
++        absl::c_any_of(folding->GetFrom(),
++                       [&](const NaryFoldingAction::NodeVisibility& from) {
++                         return removed.contains(from.node);
++                       })) {
++      continue;
++    }
++
++    const bool chained = absl::c_any_of(
++        folding->GetFrom(), [&](const NaryFoldingAction::NodeVisibility& from) {
++          return folded_members.contains(from.node);
++        });
++    std::vector<Node*> rivals;
++    if (chained) {
++      if (general_visibility == nullptr) {
++        XLS_ASSIGN_OR_RETURN(
++            auto analyses, ResourceSharingPass::VisibilityAnalyses::Create(
++                               f, ResourceSharingPass::kDefaultConfig));
++        owned_visibility.emplace(std::move(analyses));
++        general_visibility = &owned_visibility->general;
++      }
++      rivals.push_back(target);
++      for (const auto& from : folding->GetFrom()) {
++        rivals.push_back(from.node);
++        if (auto it = folded_members.find(from.node);
++            it != folded_members.end()) {
++          rivals.insert(rivals.end(), it->second.begin(), it->second.end());
++        }
++      }
++    }
+ 
+-    // Construct the visibility expression for each `from_node` in the action.
+     std::vector<Node*> from_used_expressions;
+     from_used_expressions.reserve(folding->GetFrom().size());
+-    for (const NaryFoldingAction::NodeVisibility& from : folding->GetFrom()) {
+-      XLS_ASSIGN_OR_RETURN(Node * expr,
+-                           visibility_builder->BuildVisibilityIRExpr(
+-                               f, from.node, from.edges, from.sinks));
+-      XLS_RET_CHECK(!IsLiteralUnsignedOne(expr));
+-      std::vector<Node*> sub_exprs = {expr};
+-      if (auto it = accumulated_exprs.find(from.node);
+-          it != accumulated_exprs.end()) {
+-        sub_exprs.insert(sub_exprs.end(), it->second.begin(), it->second.end());
++    for (const auto& from : folding->GetFrom()) {
++      if (!chained) {
++        XLS_ASSIGN_OR_RETURN(Node * expr,
++                             visibility_builder->BuildVisibilityIRExpr(
++                                 f, from.node, from.edges, from.sinks));
++        XLS_RET_CHECK(!IsLiteralUnsignedOne(expr));
++        from_used_expressions.push_back(expr);
++        continue;
+       }
+-      to_exprs.insert(to_exprs.end(), sub_exprs.begin(), sub_exprs.end());
+ 
+-      // Join the visibility expressions of `from_node` and nodes folded into it
+-      // by previous folding actions.
+-      XLS_RET_CHECK(!sub_exprs.empty());
+-      Node* from_used = sub_exprs.front();
+-      if (sub_exprs.size() > 1) {
++      // Recompute each contributing original value against the entire group.
++      // Retaining both the representative and its members preserves fanouts
++      // redirected to the representative by earlier folds.
++      std::vector<Node*> members = {from.node};
++      if (auto it = folded_members.find(from.node); it != folded_members.end()) {
++        members.insert(members.end(), it->second.begin(), it->second.end());
++      }
++      std::vector<Node*> conditions;
++      conditions.reserve(members.size());
++      for (Node* member : members) {
++        std::vector<Node*> others = rivals;
++        std::erase(others, member);
+         XLS_ASSIGN_OR_RETURN(
+-            from_used,
+-            f->MakeNode<NaryOp>(sub_exprs[0]->loc(), sub_exprs, Op::kOr));
++            auto edges, general_visibility->GetEdgesForMutuallyExclusiveVisibilityExpr(
++                            member, others, /*max_edges_to_handle=*/-1));
++        if (edges.empty()) {
++          break;
++        }
++        XLS_ASSIGN_OR_RETURN(Node * expr, visibility_builder->BuildVisibilityIRExpr(
++                                              f, member, edges, /*sinks=*/{}));
++        if (IsLiteralUnsignedOne(expr)) {
++          break;
++        }
++        conditions.push_back(expr);
+       }
+-      from_used_expressions.push_back(from_used);
++      if (conditions.size() != members.size()) {
++        break;
++      }
++      Node* used = conditions.front();
++      if (conditions.size() > 1) {
++        XLS_ASSIGN_OR_RETURN(
++            used, f->MakeNode<NaryOp>(used->loc(), conditions, Op::kOr));
++      }
++      from_used_expressions.push_back(used);
++    }
++    if (from_used_expressions.size() != folding->GetFrom().size()) {
++      VLOG(2) << "Skipping chained fold without a proven visibility condition: "
++              << target->GetName();
++      continue;
++    }
++    precomputed_from_used.emplace(folding.get(), std::move(from_used_expressions));
++    std::vector<Node*> target_members;
++    for (const auto& from : folding->GetFrom()) {
++      removed.insert(from.node);
++      target_members.push_back(from.node);
++      if (auto it = folded_members.find(from.node); it != folded_members.end()) {
++        target_members.insert(target_members.end(), it->second.begin(),
++                              it->second.end());
++      }
++    }
++    folded_members.emplace(target, std::move(target_members));
++    if (folding->mappings().contains(target)) {
++      removed.insert(target);
+     }
+-    precomputed_from_used[folding.get()] = std::move(from_used_expressions);
+   }
+-
+   return precomputed_from_used;
+ }
+ 
+@@ -2312,7 +2373,8 @@ ResourceSharingPass::PerformFoldingActions(
+     VisibilityBuilder* visibility_builder,
+     const NodeBackwardDependencyAnalysis& nda,
+     const std::vector<std::unique_ptr<NaryFoldingAction>>&
+-        folding_actions_to_perform) {
++        folding_actions_to_perform,
++    const VisibilityAnalysis* general_visibility) {
+   VLOG(2) << "There are " << folding_actions_to_perform.size()
+           << " folding actions to perform";
+ 
+@@ -2320,7 +2382,7 @@ ResourceSharingPass::PerformFoldingActions(
+   XLS_ASSIGN_OR_RETURN(
+       (absl::flat_hash_map<const NaryFoldingAction*, std::vector<Node*>>
+            precomputed_from_used),
+-      PrecomputeVisibilityExpressions(f, visibility_builder,
++      PrecomputeVisibilityExpressions(f, visibility_builder, general_visibility,
+                                       folding_actions_to_perform));
+ 
+   // Perform the folding actions specified
+@@ -2339,8 +2401,11 @@ ResourceSharingPass::PerformFoldingActions(
+                        })) {
+       continue;
+     }
+-    const std::vector<Node*>& from_used_expressions =
+-        precomputed_from_used.at(folding.get());
++    auto precomputed = precomputed_from_used.find(folding.get());
++    if (precomputed == precomputed_from_used.end()) {
++      continue;
++    }
++    const std::vector<Node*>& from_used_expressions = precomputed->second;
+     XLS_RET_CHECK_EQ(from_used_expressions.size(), folding->GetFrom().size());
+     XLS_ASSIGN_OR_RETURN(
+         MappedFoldingAction mapped_folding,
+@@ -2387,7 +2452,7 @@ ResourceSharingPass::PerformFoldingActions(
+                                        *visibility.nda, *visibility.bpa);
+   return PerformFoldingActions(f, next_node_id, &visibility_builder,
+                                *visibility.nda_backwards,
+-                               folding_actions_to_perform);
++                               folding_actions_to_perform, &visibility.general);
+ }
+ 
+ RedundancyGuard ResourceSharingPass::GetRedundancyGuard(
+diff --git a/xls/passes/resource_sharing_pass.h b/xls/passes/resource_sharing_pass.h
+index 187fc6a..fe6a2a2 100644
+--- a/xls/passes/resource_sharing_pass.h
++++ b/xls/passes/resource_sharing_pass.h
+@@ -485,7 +485,8 @@ class ResourceSharingPass : public OptimizationFunctionBasePass {
+                         VisibilityBuilder* visibility_builder,
+                         const NodeBackwardDependencyAnalysis& nda,
+                         const std::vector<std::unique_ptr<NaryFoldingAction>>&
+-                            folding_actions_to_perform);
++                            folding_actions_to_perform,
++                        const VisibilityAnalysis* general_visibility = nullptr);
+   static absl::StatusOr<std::vector<const NaryFoldingAction*>>
+   PerformFoldingActions(FunctionBase* f, const VisibilityAnalyses& visibility,
+                         const std::vector<std::unique_ptr<NaryFoldingAction>>&
